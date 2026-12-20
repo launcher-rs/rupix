@@ -4,6 +4,12 @@
 
 ## [Unreleased]
 
+### Changed
+
+- `rgpui` / `rgpui-platform` 升级到 1.9.0（框架级热更新通道收敛、外部 surface 与视频互操作、
+  新增不依赖 GPU 的终端渲染后端 `rgpui-tui`，`desktop` / `svg` 改为默认开启的特性；
+  公开 API 向后兼容）
+
 后续规划见 [docs/ROADMAP.md](docs/ROADMAP.md)。
 
 ## [0.3.0] - 2026-11-11

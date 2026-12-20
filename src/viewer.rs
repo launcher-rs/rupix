@@ -346,6 +346,9 @@ pub fn open_image_for_edit_in_app(main: Entity<RupixApp>, cx: &mut rgpui::App) {
         let Some(path) = paths.into_iter().next() else {
             return;
         };
+        // rgpui 1.9.0 起 prompt_for_paths 返回 PickedPath（兼容 Android SAF 的 content:// URI），
+        // 桌面端取其中的本地路径，后续逻辑继续按 PathBuf 处理。
+        let path = path.into_path();
         let Some(preview) = preview_from_path(&path) else {
             // 非图片：回写设置窗口状态，提示用户。
             cx.update(|cx| {

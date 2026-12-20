@@ -510,6 +510,9 @@ impl RupixApp {
             let Some(path) = paths.into_iter().next() else {
                 return;
             };
+            // rgpui 1.9.0 起 prompt_for_paths 返回 PickedPath（兼容 Android SAF 的 content:// URI），
+            // 桌面端取其中的本地路径，后续逻辑继续按 PathBuf 处理。
+            let path = path.into_path();
             let Some(preview) = preview_from_path(&path) else {
                 // 非图片文件：回写设置窗口状态提示。
                 let _ = this.update(cx, |state, cx| {
@@ -540,6 +543,8 @@ impl RupixApp {
             let Some(dir) = paths.into_iter().next() else {
                 return;
             };
+            // rgpui 1.9.0 起 prompt_for_paths 返回 PickedPath，取本地路径后按 PathBuf 处理。
+            let dir = dir.into_path();
             // 只要真实存在的目录，无效选择不更改当前配置。
             if !dir.is_dir() {
                 let _ = this.update(cx, |state, cx| {
@@ -573,6 +578,8 @@ impl RupixApp {
             let Some(path) = paths.into_iter().next() else {
                 return;
             };
+            // rgpui 1.9.0 起 prompt_for_paths 返回 PickedPath，取本地路径后按 PathBuf 处理。
+            let path = path.into_path();
             // 空文件直接拒收（占位或没下完），其他照单全收。
             if !ocr::is_usable_file(&path) {
                 let _ = this.update(cx, |state, cx| {
