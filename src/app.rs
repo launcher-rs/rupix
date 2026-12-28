@@ -9,13 +9,16 @@ use crate::{
     autostart,
     capture::{begin_capture, begin_picker, cap_log},
     config, export,
-    hotkey::{HotkeyKind, apply_global_hotkey, hotkey_value_to_string, save_hotkey_string},
+    hotkey::{
+        HotkeyKind, apply_global_hotkey, hotkey_value_to_string, register_all_hotkeys,
+        save_hotkey_string,
+    },
     i18n::{available_langs, lang, set_lang, tr, tr_fmt},
     ocr, toast,
     viewer::{open_viewer, preview_from_path},
 };
 use rgpui::{
-    Context, Entity, PathPromptOptions, Render, SharedString, Switch, Window,
+    App, Context, Entity, PathPromptOptions, Render, SharedString, Switch, Window,
     components::{
         HotkeyInput, HotkeyInputState, HotkeyValue,
         status_bar::{StatusBar, StatusBarItem},
@@ -24,7 +27,7 @@ use rgpui::{
     prelude::*,
     px, rgb,
 };
-use std::path::PathBuf;
+use std::{path::PathBuf, time::Duration};
 
 /// 项目仓库地址（关于页展示、打开与复制共用）。
 const REPO_URL: &str = "https://github.com/launcher-rs/rupix";
@@ -409,6 +412,8 @@ pub struct RupixApp {
     recents: Vec<(PathBuf, String)>,
     /// 开机启动当前状态（通用 Tab 开关的显示与切换依据，启动时读真实状态）。
     autostart: bool,
+    /// 最近一次全局热键注册失败摘要（`None` 表示全部生效，托盘据此显示重试入口）。
+    pub(crate) hotkey_error: Option<String>,
 }
 
 impl RupixApp {
@@ -420,12 +425,14 @@ impl RupixApp {
     /// - `region_hotkey`: 当前生效的区域截图热键字符串。
     /// - `full_hotkey`: 当前生效的全屏截图热键字符串。
     /// - `picker_hotkey`: 当前生效的屏幕取色热键字符串。
+    /// - `hotkey_error`: 启动阶段热键注册失败摘要（有错时状态栏与托盘可见）。
     pub fn new(
         _window: &mut Window,
         cx: &mut Context<Self>,
         region_hotkey: String,
         full_hotkey: String,
         picker_hotkey: String,
+        hotkey_error: Option<String>,
     ) -> Self {
         Self {
             capturing: false,
@@ -445,6 +452,7 @@ impl RupixApp {
             recents: Vec::new(),
             // 开机启动状态实时取自注册表 / 自启动文件，避免与系统实际状态脱节。
             autostart: autostart::is_enabled(),
+            hotkey_error,
         }
     }
 
@@ -734,11 +742,40 @@ impl RupixApp {
                     &[("label", &kind.label()), ("text", &text)],
                 );
                 self.set_status(&msg, cx);
+                // 处于异常态时改键可能已解决冲突，延迟重检全部热键并同步托盘入口。
+                self.schedule_hotkey_refresh(cx, false);
             }
             Err(error) => {
                 self.set_status(&error, cx);
             }
         }
+    }
+
+    /// 记录热键注册结果并同步状态栏（托盘菜单由调用方 [`refresh_hotkeys`] 统一刷新）。
+    pub(crate) fn set_hotkey_error(&mut self, error: Option<String>, cx: &mut Context<Self>) {
+        self.hotkey_error = error.clone();
+        if let Some(detail) = error {
+            self.set_status(&tr_fmt("hotkey.not_ready", &[("detail", &detail)]), cx);
+        } else {
+            cx.notify();
+        }
+    }
+
+    /// 若当前存在热键异常，延迟重检全部热键并同步托盘入口。
+    ///
+    /// 延迟到下一轮事件循环，是为了避开 `Context<Self>` 对同一实体的重入可变借用。
+    pub(crate) fn schedule_hotkey_refresh(&self, cx: &mut Context<Self>, notify_on_error: bool) {
+        if self.hotkey_error.is_none() {
+            return;
+        }
+        let main = cx.entity();
+        cx.spawn(async move |_this, cx| {
+            cx.background_executor()
+                .timer(Duration::from_millis(200))
+                .await;
+            cx.update(|cx| refresh_hotkeys(cx, &main, notify_on_error));
+        })
+        .detach();
     }
 
     /// 单个热键录制卡片（每种截图一张，录制后自动应用）。
@@ -1356,8 +1393,9 @@ impl RupixApp {
                             .child(name.clone())
                             .on_click(move |_, _, cx| {
                                 set_lang(&code);
-                                // 托盘文案是静态注册的，切换语言后要重建一次菜单。
-                                crate::tray::refresh_labels(cx);
+                                let show_retry = v.read(cx).hotkey_error.is_some();
+                                // 托盘文案是静态注册的，切换语言后要重建一次菜单，并保留热键异常入口。
+                                crate::tray::refresh_labels(cx, show_retry);
                                 v.update(cx, |this, cx| {
                                     let msg = tr_fmt("lang.switched", &[("lang", &name)]);
                                     this.set_status(&msg, cx);
@@ -1649,5 +1687,33 @@ impl Render for RupixApp {
                     .id("rupix-status")
                     .tooltip(status),
             ]))
+    }
+}
+
+/// 重新注册全部全局热键，并同步状态栏、托盘菜单与系统通知。
+///
+/// 启动后延迟重试、系统唤醒、托盘手动重试与改键后的异常态复检共用本入口。
+///
+/// # 参数
+/// - `cx`: 应用上下文。
+/// - `main`: 主视图实体，用于读写热键错误状态。
+/// - `notify_on_error`: 从「正常」变为「有错」时是否弹系统通知
+///   （开机首次失败与用户手动重试要弹，系统唤醒后的静默重试不弹）。
+pub(crate) fn refresh_hotkeys(cx: &mut App, main: &Entity<RupixApp>, notify_on_error: bool) {
+    let had_error = main.read(cx).hotkey_error.is_some();
+    let errors = register_all_hotkeys(cx);
+    let summary = if errors.is_empty() {
+        None
+    } else {
+        Some(errors.join("; "))
+    };
+    main.update(cx, |this, cx| this.set_hotkey_error(summary.clone(), cx));
+    crate::tray::refresh_labels(cx, summary.is_some());
+
+    // 只在「正常 ↔ 异常」状态切换时弹通知，避免每次唤醒 / 重试都打扰用户。
+    if had_error && summary.is_none() {
+        let _ = cx.show_notification(&tr("hotkey.restored_title"), &tr("hotkey.restored_body"));
+    } else if !had_error && summary.is_some() && notify_on_error {
+        let _ = cx.show_notification(&tr("hotkey.failed_title"), &tr("hotkey.failed_body"));
     }
 }

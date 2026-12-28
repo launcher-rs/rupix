@@ -19,6 +19,8 @@ const MENU_OPEN_IMAGE: &str = "open_image";
 const MENU_EDIT_LAST: &str = "edit_last";
 /// 显示设置窗口菜单项编号。
 const MENU_SHOW: &str = "show_window";
+/// 热键异常时手动重注册菜单项编号。
+const MENU_HOTKEY_RETRY: &str = "hotkey_retry";
 /// 退出菜单项编号。
 const MENU_QUIT: &str = "quit";
 
@@ -28,13 +30,19 @@ const MENU_QUIT: &str = "quit";
 /// - `cx`: 应用上下文。
 /// - `main_win`: 主窗口句柄（显隐与截图触发用）。
 /// - `main`: 主视图实体（截图状态机所在）。
-pub fn setup_tray(cx: &mut App, main_win: WindowHandle<RupixApp>, main: Entity<RupixApp>) {
+/// - `show_hotkey_retry`: 启动阶段热键注册是否有失败项，决定托盘是否多出重试入口。
+pub fn setup_tray(
+    cx: &mut App,
+    main_win: WindowHandle<RupixApp>,
+    main: Entity<RupixApp>,
+    show_hotkey_retry: bool,
+) {
     // 没有窗口也要保持运行，否则隐藏主窗口即退出进程。
     cx.set_keep_alive_without_windows(true);
     cx.set_tray_tooltip(&tr("tray.tooltip"));
     // 托盘图标：品牌蓝取景框 + 山形（`assets/tray.png`，PNG 字节由后端解码）。
     cx.set_tray_icon(Some(include_bytes!("../assets/tray.png")));
-    cx.set_tray_menu(tray_menu());
+    cx.set_tray_menu(tray_menu(show_hotkey_retry));
 
     // 左键单击托盘图标即显示设置窗口（右键弹出菜单由系统负责）。
     let show_win = main_win;
@@ -53,14 +61,15 @@ pub fn setup_tray(cx: &mut App, main_win: WindowHandle<RupixApp>, main: Entity<R
         // 重新打开最近一张截图：不用再走文件对话框挑图。
         MENU_EDIT_LAST => main.update(cx, |view, cx| view.open_last_for_edit(cx)),
         MENU_SHOW => show_main_window(cx, main_win),
+        MENU_HOTKEY_RETRY => crate::app::refresh_hotkeys(cx, &main, true),
         MENU_QUIT => cx.quit(),
         _ => {}
     });
 }
 
-/// 托盘菜单项（按当前语言生成；初始化与语言切换后重建共用）。
-fn tray_menu() -> Vec<TrayMenuItem> {
-    vec![
+/// 托盘菜单项（按当前语言与热键异常状态生成；初始化、语言切换与重试后重建共用）。
+fn tray_menu(show_hotkey_retry: bool) -> Vec<TrayMenuItem> {
+    let mut items = vec![
         TrayMenuItem::Action {
             label: tr("tray.region").into(),
             id: MENU_REGION.into(),
@@ -87,20 +96,32 @@ fn tray_menu() -> Vec<TrayMenuItem> {
             label: tr("tray.show").into(),
             id: MENU_SHOW.into(),
         },
-        TrayMenuItem::Action {
-            label: tr("tray.quit").into(),
-            id: MENU_QUIT.into(),
-        },
-    ]
+    ];
+    if show_hotkey_retry {
+        items.push(TrayMenuItem::Separator);
+        items.push(TrayMenuItem::Action {
+            label: tr("hotkey.tray_retry").into(),
+            id: MENU_HOTKEY_RETRY.into(),
+        });
+    }
+    items.push(TrayMenuItem::Separator);
+    items.push(TrayMenuItem::Action {
+        label: tr("tray.quit").into(),
+        id: MENU_QUIT.into(),
+    });
+    items
 }
 
-/// 按当前语言刷新托盘提示与菜单（设置页切换语言后调用，避免托盘文案停留在旧语言）。
+/// 按当前语言与热键异常状态刷新托盘提示与菜单。
+///
+/// 设置页切换语言、热键注册状态变化后都要调用，避免托盘文案停留在旧状态。
 ///
 /// # 参数
 /// - `cx`: 应用上下文。
-pub fn refresh_labels(cx: &mut App) {
+/// - `show_hotkey_retry`: 是否展示「热键异常 · 点此重试」入口。
+pub fn refresh_labels(cx: &mut App, show_hotkey_retry: bool) {
     cx.set_tray_tooltip(&tr("tray.tooltip"));
-    cx.set_tray_menu(tray_menu());
+    cx.set_tray_menu(tray_menu(show_hotkey_retry));
 }
 
 /// 从 App 上下文触发截图（托盘菜单 / 全局热键共用）。

@@ -138,3 +138,14 @@ pub fn apply_global_hotkey(cx: &mut App, kind: HotkeyKind, hotkey: &str) -> Resu
             )
         })
 }
+
+/// 幂等注册全部全局截图热键，返回失败项的中文错误列表（空表示全部成功）。
+///
+/// 启动、延迟重试、系统唤醒与托盘手动重试共用本入口；每项经
+/// [`apply_global_hotkey`] 先注销再注册，重复调用安全。
+pub fn register_all_hotkeys(cx: &mut App) -> Vec<String> {
+    [HotkeyKind::Region, HotkeyKind::Full, HotkeyKind::Picker]
+        .into_iter()
+        .filter_map(|kind| apply_global_hotkey(cx, kind, &load_hotkey_string(kind)).err())
+        .collect()
+}

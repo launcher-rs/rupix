@@ -349,6 +349,48 @@ fn builtin(lang: &Lang, key: &str) -> Option<&'static str> {
                 "{label} hotkey registration failed ({hotkey}): {error}"
             }
         }
+        "hotkey.not_ready" => {
+            if zh {
+                "热键未生效：{detail}"
+            } else {
+                "Hotkeys not active: {detail}"
+            }
+        }
+        "hotkey.tray_retry" => {
+            if zh {
+                "热键异常 · 点此重试"
+            } else {
+                "Hotkey issue · click to retry"
+            }
+        }
+        "hotkey.restored_title" => {
+            if zh {
+                "快捷键已恢复"
+            } else {
+                "Hotkeys restored"
+            }
+        }
+        "hotkey.restored_body" => {
+            if zh {
+                "全局快捷键已重新注册，可正常使用。"
+            } else {
+                "Global hotkeys have been re-registered."
+            }
+        }
+        "hotkey.failed_title" => {
+            if zh {
+                "部分快捷键未生效"
+            } else {
+                "Some hotkeys not active"
+            }
+        }
+        "hotkey.failed_body" => {
+            if zh {
+                "请右键托盘「热键异常 · 点此重试」，或在设置中调整按键。"
+            } else {
+                "Right-click the tray icon to retry, or change the keys in Settings."
+            }
+        }
         // —— 保存目录卡 ——
         "savedir.title" => {
             if zh {

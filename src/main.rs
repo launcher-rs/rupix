@@ -18,12 +18,15 @@ mod tray;
 mod viewer;
 mod window;
 
-use std::{cell::RefCell, rc::Rc};
+use std::{cell::RefCell, rc::Rc, time::Duration};
 
 use rgpui::{App, Bounds, Entity, WindowHandle, prelude::*, px, size};
 use rgpui_platform::application;
 
 use crate::{app::RupixApp, hotkey::HotkeyKind};
+
+/// 启动后延迟重注册全局热键的等待时间：避开开机自启、输入法与 Explorer 初始化高峰。
+const HOTKEY_RETRY_DELAY: Duration = Duration::from_secs(5);
 
 // 检查器全局动作：F12 开关右侧 inspector 面板。
 // 仅调试构建（或显式 --features inspector）编译，release 默认剥离。
@@ -44,7 +47,17 @@ fn main() {
         return;
     };
     std::mem::forget(_guard);
-    application().run(|cx: &mut App| {
+    let app = application();
+    // 休眠唤醒会让部分热键注册失效：经 Application 挂载唤醒回调（必须在 app.run 之前），
+    // 用 Rc 桥接建窗后才能拿到的主视图实体。
+    let wake_main_cell: Rc<RefCell<Option<Entity<RupixApp>>>> = Rc::new(RefCell::new(None));
+    let wake_main_for_event = wake_main_cell.clone();
+    app.on_system_wake(move |cx| {
+        if let Some(main) = wake_main_for_event.borrow().as_ref() {
+            crate::app::refresh_hotkeys(cx, main, false);
+        }
+    });
+    app.run(move |cx: &mut App| {
         // 初始化主题与内置组件（HotkeyInput / Input 等依赖它）。
         rgpui::init_all(cx);
         // 语言初始化必须在建窗前：窗口标题与状态文案都走词表。
@@ -65,12 +78,21 @@ fn main() {
         let full_hotkey = hotkey::load_hotkey_string(HotkeyKind::Full);
         let picker_hotkey = hotkey::load_hotkey_string(HotkeyKind::Picker);
 
+        // 热键注册：统一入口，启动 / 延迟重试 / 系统唤醒 / 托盘重试共用同一套逻辑。
+        let boot_errors = hotkey::register_all_hotkeys(cx);
+        let boot_error = if boot_errors.is_empty() {
+            None
+        } else {
+            Some(boot_errors.join("; "))
+        };
+
         // 主窗口实体需要在构建闭包外使用，用容器带出来。
         let main_cell: Rc<RefCell<Option<Entity<RupixApp>>>> = Rc::new(RefCell::new(None));
         let main_cell_for_build = main_cell.clone();
         let region_for_build = region_hotkey.clone();
         let full_for_build = full_hotkey.clone();
         let picker_for_build = picker_hotkey.clone();
+        let boot_error_for_build = boot_error.clone();
         // 三张热键卡片 + 截图行为两项，默认窗口加高到 480，保证截图 Tab 不用滚动。
         let bounds = Bounds::centered(None, size(px(560.), px(480.)), cx);
         let opened = cx.open_window(
@@ -94,6 +116,7 @@ fn main() {
                         region_for_build,
                         full_for_build,
                         picker_for_build,
+                        boot_error_for_build,
                     )
                 });
                 *main_cell_for_build.borrow_mut() = Some(view.clone());
@@ -120,33 +143,36 @@ fn main() {
             return;
         };
 
-        // 托盘常驻：截图入口与退出都走这里。
-        tray::setup_tray(cx, main_win, main.clone());
-
-        // 注册三个系统级全局热键（失焦可用），触发走托盘同款入口。
-        // 全部成功才报组合状态，任一失败展示全部错误（成功的不受影响）。
-        let region_result = hotkey::apply_global_hotkey(cx, HotkeyKind::Region, &region_hotkey);
-        let full_result = hotkey::apply_global_hotkey(cx, HotkeyKind::Full, &full_hotkey);
-        let picker_result = hotkey::apply_global_hotkey(cx, HotkeyKind::Picker, &picker_hotkey);
-        let mut boot_errors = Vec::new();
-        for result in [&region_result, &full_result, &picker_result] {
-            if let Err(error) = result {
-                boot_errors.push(error.clone());
-            }
-        }
-        let boot_msg = if boot_errors.is_empty() {
-            i18n::tr_fmt(
+        // 托盘常驻：截图入口与退出都走这里；热键注册失败时多出重试入口。
+        tray::setup_tray(cx, main_win, main.clone(), boot_error.is_some());
+        let boot_msg = match &boot_error {
+            None => i18n::tr_fmt(
                 "app.boot_ready",
                 &[
                     ("region", &region_hotkey),
                     ("full", &full_hotkey),
                     ("picker", &picker_hotkey),
                 ],
-            )
-        } else {
-            boot_errors.join("; ")
+            ),
+            Some(detail) => detail.clone(),
         };
         main.update(cx, |view, cx| view.set_status(&boot_msg, cx));
+        // 窗口默认隐藏，状态栏错误用户看不到：改用系统通知告知快捷键未生效。
+        if boot_error.is_some() {
+            let _ = cx.show_notification(
+                &i18n::tr("hotkey.failed_title"),
+                &i18n::tr("hotkey.failed_body"),
+            );
+        }
+        // 开机 5 秒后幂等重注册：避开自启 / 输入法 / Explorer 初始化高峰，自愈竞态。
+        let retry_main = main.clone();
+        cx.spawn(async move |cx| {
+            cx.background_executor().timer(HOTKEY_RETRY_DELAY).await;
+            cx.update(|cx| crate::app::refresh_hotkeys(cx, &retry_main, true));
+        })
+        .detach();
+        // 把主视图实体交给启动前注册的休眠唤醒回调。
+        *wake_main_cell.borrow_mut() = Some(main.clone());
         cx.on_global_hotkey(move |id, cx| {
             // 按编号分发截图种类，其他全局热键（若有）忽略。
             if id == HotkeyKind::Region.id() {

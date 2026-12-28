@@ -174,7 +174,7 @@ rupix/
 ├── assets/                 图标、托盘图标、OCR 默认模型、README 截图
 ├── build.rs                Windows exe 图标嵌入 + OCR 模型分发到输出目录
 ├── scripts/                OCR 模型下载脚本
-├── docs/                   RELEASING（发版 / CI）、ROADMAP（路线图）
+├── docs/                   RELEASING（发版 / CI）、ROADMAP（路线图）、HOTKEY_STARTUP（热键自愈）
 ├── src/
 │   ├── main.rs             程序入口：CLI 早分发、单例、托盘、全局热键
 │   ├── app.rs              设置窗口：截图入口、行为开关、热键、保存、OCR、通用、关于
@@ -186,7 +186,7 @@ rupix/
 │   ├── shapes.rs           矢量标注模型与颜色预设
 │   ├── toast.rs            右下角保存提示胶囊
 │   ├── window.rs           顶层窗口枚举 / 命中（桌面物理坐标，Windows）与自身窗口排除抓屏
-│   ├── hotkey.rs           全局热键注册与持久化
+│   ├── hotkey.rs           全局热键注册、持久化与启动自愈
 │   ├── tray.rs             托盘常驻与菜单
 │   ├── cli.rs              命令行截图
 │   ├── ocr.rs              离线 OCR 与模型查找
