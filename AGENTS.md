@@ -24,12 +24,13 @@ cargo test             # 运行测试（如有）
 ```
 
 - 不要升级 `rgpui` 大版本，除非用户明确要求。
+- 离线 OCR（`src/ocr.rs`）走 `rusto-rs` 0.4（与 rujian / rucap 同源，`features = ["uniffi"]` 取 Mutex 包装的 `Send + Sync` 引擎）：纯 Rust 推理后端 `rusto-nn`，默认模型 PP-OCRv6 tiny 三件套（`ppocrv6_tiny_det.rten` / `ppocrv6_tiny_rec.rten` / `ppocrv6_dict.txt`，约 6.4MB），保留设置页「手动指定三文件 / 默认目录自动发现 / `--features bundled-ocr-models` 内嵌」三来源；2026-12-29 实测替换原 `ocr-rs`（C++ MNN + 21MB 模型）。`scripts/download-ocr-models.ps1` 默认走 hf-mirror 并回退 huggingface.co，`build.rs` 同步三件套到输出目录旁 `models/`。
 - 新增第三方依赖前，先说明理由，优先使用标准库与 rgpui 内建能力。
 
 ## 3. 代码风格
 
 - 使用 `cargo fmt` 默认风格，4 空格缩进。
-- 文件 / 模块按功能划分：`config.rs`（统一配置：exe 旁单个 `rupix-config.json`）/ `capture.rs`（多显示器逐屏首帧捕获、全屏拼接 + 截图后统一收尾）/ `overlay.rs`（区域选择浮层，多屏各一层、含窗口吸附）/ `viewer.rs`（预览标注）/ `export.rs`（烧录保存复制，跨平台系统字体加载）/ `shapes.rs`（矢量标注模型与颜色预设）/ `picker.rs`（屏幕取色，多屏各一层）/ `toast.rs`（截图保存提示：右下角胶囊，1.6 秒自动消失、不抢焦点、排除出抓屏）/ `window.rs`（顶层窗口枚举 / 命中，Windows，桌面物理坐标；其他平台空实现；另含自身窗口排除抓屏）/ `hotkey.rs`（快捷键）/ `tray.rs`（托盘：截图 / 编辑最近一张 / 打开图片编辑 / 设置 / 退出）/ `app.rs`（设置窗口：截图入口（含编辑最近一张）/ 截图行为开关（截图后自动复制到剪贴板、截图后打开编辑窗，持久化在统一配置）/ 快捷键 / 保存 / OCR 模型 / 通用（语言、开机启动）/ 关于）/ `cli.rs`（命令行截图：全屏 / 区域直存 PNG）/ `i18n.rs`（界面语言：中英内置，外部语言文件扩展）/ `ocr.rs`（离线 OCR：内嵌/默认目录/手动三文件三处来源，后台识别底图并落成文字标注）/ `autostart.rs`（开机启动：Windows 注册表 Run / macOS LaunchAgents / Linux XDG autostart）。新增模块同步更新此行。
+- 文件 / 模块按功能划分：`config.rs`（统一配置：exe 旁单个 `rupix-config.json`）/ `capture.rs`（多显示器逐屏首帧捕获、全屏拼接 + 截图后统一收尾）/ `overlay.rs`（区域选择浮层，多屏各一层、含窗口吸附）/ `viewer.rs`（预览标注）/ `export.rs`（烧录保存复制，跨平台系统字体加载）/ `shapes.rs`（矢量标注模型与颜色预设）/ `picker.rs`（屏幕取色，多屏各一层）/ `toast.rs`（截图保存提示：右下角胶囊，1.6 秒自动消失、不抢焦点、排除出抓屏）/ `window.rs`（顶层窗口枚举 / 命中，Windows，桌面物理坐标；其他平台空实现；另含自身窗口排除抓屏）/ `hotkey.rs`（快捷键）/ `tray.rs`（托盘：截图 / 编辑最近一张 / 打开图片编辑 / 设置 / 退出）/ `app.rs`（设置窗口：截图入口（含编辑最近一张）/ 截图行为开关（截图后自动复制到剪贴板、截图后打开编辑窗，持久化在统一配置）/ 快捷键 / 保存 / OCR 模型 / 通用（语言、开机启动）/ 关于）/ `cli.rs`（命令行截图：全屏 / 区域直存 PNG）/ `i18n.rs`（界面语言：中英内置，外部语言文件扩展）/ `ocr.rs`（离线 OCR：rusto-rs + PP-OCRv6 tiny，内嵌/默认目录/手动三文件三处来源，后台识别底图并落成文字标注）/ `autostart.rs`（开机启动：Windows 注册表 Run / macOS LaunchAgents / Linux XDG autostart）。新增模块同步更新此行。
 - 公开 API 必须有文档注释，内部复杂逻辑必须有行内注释。
 - 错误处理优先返回 `anyhow::Result` / `std::io::Result` 或自定义错误枚举，禁止在库逻辑中直接 `unwrap()` / `expect()`（示例与测试代码除外）。
 - UI 文案默认中文，预留英文国际化接口。

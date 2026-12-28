@@ -665,16 +665,16 @@ fn builtin(lang: &Lang, key: &str) -> Option<&'static str> {
         }
         "ocr.dl_from" => {
             if zh {
-                "上游地址一（ocr-rs 官方模型库，下载 det / rec / 字典三件套）："
+                "上游地址（rusto 官方模型库，下载 det.rten / rec.rten / dict.txt 三件套）："
             } else {
-                "Source 1 (official ocr-rs model repo, fetch the det / rec / keys trio):"
+                "Upstream (official rusto model repo, fetch the det.rten / rec.rten / dict.txt trio):"
             }
         }
         "ocr.dl_hf" => {
             if zh {
-                "上游地址二（自有 HF 仓库，按家族分目录，推荐）："
+                "国内镜像（hf-mirror，与上游同一批三件套）："
             } else {
-                "Source 2 (own HF repo, organized per family, recommended):"
+                "Domestic mirror (hf-mirror, same trio as upstream):"
             }
         }
         "ocr.dl_cmd" => {
@@ -686,9 +686,9 @@ fn builtin(lang: &Lang, key: &str) -> Option<&'static str> {
         }
         "ocr.dl_files" => {
             if zh {
-                "默认用 PP-OCRv5 mobile（PP-OCRv5_mobile_det.mnn / PP-OCRv5_mobile_rec.mnn / ppocr_keys_v5.txt）；v6 small/medium/tiny、v4 及表外三件套放同一目录、设置里指向即可"
+                "默认用 PP-OCRv6 tiny（ppocrv6_tiny_det.rten / ppocrv6_tiny_rec.rten / ppocrv6_dict.txt）；v6 small/medium、v5/v4 及小语种三件套放同一目录、设置里指向即可"
             } else {
-                "Default is PP-OCRv5 mobile (PP-OCRv5_mobile_det.mnn / PP-OCRv5_mobile_rec.mnn / ppocr_keys_v5.txt); drop v6 small/medium/tiny, v4 or other trios in one folder and point settings at it"
+                "Default is PP-OCRv6 tiny (ppocrv6_tiny_det.rten / ppocrv6_tiny_rec.rten / ppocrv6_dict.txt); drop v6 small/medium, v5/v4 or multilingual trios in one folder and point settings at it"
             }
         }
         // —— 截图入口与提示 ——

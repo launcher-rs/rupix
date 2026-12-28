@@ -1,25 +1,29 @@
-//! OCR 模块：基于 ocr-rs（PP-OCRv5 mobile + MNN）的离线中英文识别。
+//! OCR 模块：基于 rusto-rs（PP-OCRv6 tiny + 纯 Rust 推理后端）的离线中英文及小语种识别。
 //!
 //! 三处来源（按优先级）：
-//! 1. 内嵌：`--features bundled-ocr-models` 把默认三件套打进二进制（约 +21MB），
-//!    开箱即用；默认关闭，外置优先。
-//! 2. 手动指定：设置页 OCR 模型中逐个指定检测 / 识别 / 字典三个文件，
+//! 1. 手动指定：设置页 OCR 模型中逐个指定检测 / 识别 / 字典三个文件，
 //!    文件名不做任何匹配，换模型直接选文件即可。
-//! 3. 默认目录：在 [`candidate_dirs`] 列出的目录里找模型三件套
+//! 2. 默认目录：在 [`candidate_dirs`] 列出的目录里找模型三件套
 //!    （[`KNOWN_TRIOS`] 列出的家族按名识别，表外走通用兜底）。
+//! 3. 内嵌：`--features bundled-ocr-models` 把默认三件套打进二进制（约 +6.4MB），
+//!    外置全缺时首次落盘到临时目录再交给引擎，开箱即用；默认关闭。
 //!
 //! 缺失时调用方只管提示用户模型不存在，不 panic。
 //!
-//! - 引擎全局懒加载一次，多线程共享（`OcrEngine: Send + Sync` 已由 example 验证）；
-//! - [`recognize_image`] 是阻塞调用（单张大图约 0.6s），必须在后台线程跑，
+//! - 引擎全局懒加载一次，多线程共享（`ffi_bindgen::RustO` 内部用 Mutex 包装，是 `Send + Sync`）；
+//! - [`recognize_image`] 是阻塞调用（单张大图约 0.5–1.5s），必须在后台线程跑，
 //!   前台直接调会卡死界面（见 viewer 的识别按钮）；
 //! - 结果先过 [`filter_lines`]（低置信度与图标误检过滤），坐标直接是图片像素，
 //!   与 `shapes` 同一坐标系，可直接落成文字标注。
 
 use std::path::{Path, PathBuf};
-use std::sync::OnceLock;
+use std::sync::{Arc, OnceLock};
 
 use image::RgbaImage;
+use rusto::ffi_bindgen::{
+    DetectTextResult, DetectionConfig, InitializeConfig, OcrRunOptions, OutputGranularity,
+    RecognitionConfig, RustO,
+};
 
 use crate::{config, shapes::PixelRect};
 
@@ -32,124 +36,125 @@ pub const OCR_TEXT_SIZE_MIN: f32 = 12.0;
 /// 落为标注时字号上限（图片像素）：整行大标题也钳制，避免一落盘就糊满屏。
 pub const OCR_TEXT_SIZE_MAX: f32 = 96.0;
 /// 默认模型文件名：检测模型（内嵌包与自动查找首选，见 [`KNOWN_TRIOS`] 首项）。
-const DET_MODEL: &str = "PP-OCRv5_mobile_det.mnn";
+const DET_MODEL: &str = "ppocrv6_tiny_det.rten";
 /// 默认模型文件名：识别模型（同上）。
-const REC_MODEL: &str = "PP-OCRv5_mobile_rec.mnn";
+const REC_MODEL: &str = "ppocrv6_tiny_rec.rten";
 /// 默认模型文件名：字符字典（同上）。
-const KEYS_FILE: &str = "ppocr_keys_v5.txt";
+const KEYS_FILE: &str = "ppocrv6_dict.txt";
 /// 环境变量覆盖模型目录（开发期切换模型版本用）。
 const MODELS_ENV: &str = "RUPIX_OCR_MODELS";
-/// 上游模型库地址（ocr-rs 官方 models 目录，设置页下载指引展示用）。
-pub const MODELS_UPSTREAM_URL: &str = "https://github.com/zibo-chen/ocr-rs/tree/next/models";
-/// 自有模型库地址（HF 全家族目录，设置页下载指引展示用）。
-pub const HF_MODELS_URL: &str = "https://huggingface.co/launcher-rs/rupix-models";
+/// 上游模型库地址（rusto 官方模型仓库，设置页下载指引展示用）。
+pub const MODELS_UPSTREAM_URL: &str =
+    "https://huggingface.co/byrizki/rusto-models/tree/main/ppocrv6-tiny";
+/// 国内镜像模型库地址（hf-mirror，国内访问通常比 huggingface.co 稳）。
+pub const HF_MODELS_URL: &str = "https://hf-mirror.com/byrizki/rusto-models/tree/main/ppocrv6-tiny";
 /// 一键下载命令（仓库根下执行，设置页下载指引展示 / 复制用）。
 pub const DOWNLOAD_CMD: &str =
     "powershell -ExecutionPolicy Bypass -File scripts/download-ocr-models.ps1";
 
 /// 已知模型三件套（检测 / 识别 / 字典文件名 + 家族标签），按优先级排序。
 ///
-/// 首选 PP-OCRv5 mobile（默认，与内嵌包一致）；其余为 ocr-rs 2.4 验证过的家族，
-/// 用户从上游 models 目录（见 `scripts/download-ocr-models.ps1`）下载任一套，
-/// 在设置页指向该目录即可使用。
+/// 首选 PP-OCRv6 tiny（默认，与内嵌包一致）；其余为 rusto 0.4 支持的家族，
+/// 含小语种识别模型（与 PP-OCRv5 mobile 检测模型搭配）。
+/// 用户从上游模型目录（见 `scripts/download-ocr-models.ps1`）下载任一套，
+/// 在设置页指向该目录即可使用。文件名遵循 rusto-core `get_base_pipeline_assets` 的规范名。
 const KNOWN_TRIOS: &[(&str, &str, &str, &str)] = &[
-    (DET_MODEL, REC_MODEL, KEYS_FILE, "PP-OCRv5 mobile"),
+    (DET_MODEL, REC_MODEL, KEYS_FILE, "PP-OCRv6 tiny"),
     (
-        "PP-OCRv5_mobile_det_fp16.mnn",
-        "PP-OCRv5_mobile_rec_fp16.mnn",
-        "ppocr_keys_v5.txt",
-        "PP-OCRv5 mobile fp16",
+        "ppocrv6_tiny_int8_det.rten",
+        "ppocrv6_tiny_int8_rec.rten",
+        "ppocrv6_dict.txt",
+        "PP-OCRv6 tiny int8",
     ),
     (
-        "PP-OCRv6_small_det.mnn",
-        "PP-OCRv6_small_rec.mnn",
-        "ppocr_keys_v6_small.txt",
+        "ppocrv6_tiny_fp16_det.mnn",
+        "ppocrv6_tiny_fp16_rec.mnn",
+        "ppocrv6_dict.txt",
+        "PP-OCRv6 tiny fp16",
+    ),
+    (
+        "ppocrv6_small_det.rten",
+        "ppocrv6_small_rec.rten",
+        "ppocrv6_small_dict.txt",
         "PP-OCRv6 small",
     ),
     (
-        "PP-OCRv6_medium_det.mnn",
-        "PP-OCRv6_medium_rec.mnn",
-        "ppocr_keys_v6_medium.txt",
+        "ppocrv6_medium_det.rten",
+        "ppocrv6_medium_rec.rten",
+        "ppocrv6_medium_dict.txt",
         "PP-OCRv6 medium",
     ),
     (
-        "PP-OCRv6_tiny_det.mnn",
-        "PP-OCRv6_tiny_rec.mnn",
-        "ppocr_keys_v6_tiny.txt",
-        "PP-OCRv6 tiny",
+        "ppocrv5_mobile_det.rten",
+        "ppocrv5_mobile_rec.rten",
+        "ppocrv5_dict.txt",
+        "PP-OCRv5 mobile",
     ),
     (
-        "ch_PP-OCRv4_det_infer.mnn",
-        "ch_PP-OCRv4_rec_infer.mnn",
-        "ppocr_keys_v4.txt",
-        "PP-OCRv4",
+        "ppocrv4_mobile_det.rten",
+        "ppocrv4_mobile_rec.rten",
+        "ppocrv4_dict.txt",
+        "PP-OCRv4 mobile",
     ),
-    // 小语种：与默认共用检测模型，识别模型与字典按语种区分
-    // （自有 HF 仓库 `ocr/pp-ocrv5-<语种>/` 目录即按此结构存放）。
+    // 小语种：与 PP-OCRv5 mobile 检测模型搭配，识别模型与字典按语种区分。
     (
-        DET_MODEL,
-        "arabic_PP-OCRv5_mobile_rec_infer.mnn",
-        "ppocr_keys_arabic.txt",
+        "ppocrv5_mobile_det.rten",
+        "ppocrv5_rec_arabic.rten",
+        "ppocrv5_dict_arabic.txt",
         "PP-OCRv5 阿拉伯语",
     ),
     (
-        DET_MODEL,
-        "cyrillic_PP-OCRv5_mobile_rec_infer.mnn",
-        "ppocr_keys_cyrillic.txt",
+        "ppocrv5_mobile_det.rten",
+        "ppocrv5_rec_cyrillic.rten",
+        "ppocrv5_dict_cyrillic.txt",
         "PP-OCRv5 西里尔语",
     ),
     (
-        DET_MODEL,
-        "devanagari_PP-OCRv5_mobile_rec_infer.mnn",
-        "ppocr_keys_devanagari.txt",
+        "ppocrv5_mobile_det.rten",
+        "ppocrv5_rec_devanagari.rten",
+        "ppocrv5_dict_devanagari.txt",
         "PP-OCRv5 天城文",
     ),
     (
-        DET_MODEL,
-        "el_PP-OCRv5_mobile_rec_infer.mnn",
-        "ppocr_keys_el.txt",
+        "ppocrv5_mobile_det.rten",
+        "ppocrv5_rec_el.rten",
+        "ppocrv5_dict_el.txt",
         "PP-OCRv5 希腊语",
     ),
     (
-        DET_MODEL,
-        "en_PP-OCRv5_mobile_rec_infer.mnn",
-        "ppocr_keys_en.txt",
-        "PP-OCRv5 英语",
-    ),
-    (
-        DET_MODEL,
-        "eslav_PP-OCRv5_mobile_rec_infer.mnn",
-        "ppocr_keys_eslav.txt",
+        "ppocrv5_mobile_det.rten",
+        "ppocrv5_rec_eslav.rten",
+        "ppocrv5_dict_eslav.txt",
         "PP-OCRv5 东斯拉夫语",
     ),
     (
-        DET_MODEL,
-        "korean_PP-OCRv5_mobile_rec_infer.mnn",
-        "ppocr_keys_korean.txt",
+        "ppocrv5_mobile_det.rten",
+        "ppocrv5_rec_korean.rten",
+        "ppocrv5_dict_korean.txt",
         "PP-OCRv5 韩语",
     ),
     (
-        DET_MODEL,
-        "latin_PP-OCRv5_mobile_rec_infer.mnn",
-        "ppocr_keys_latin.txt",
+        "ppocrv5_mobile_det.rten",
+        "ppocrv5_rec_latin.rten",
+        "ppocrv5_dict_latin.txt",
         "PP-OCRv5 拉丁语",
     ),
     (
-        DET_MODEL,
-        "ta_PP-OCRv5_mobile_rec_infer.mnn",
-        "ppocr_keys_ta.txt",
+        "ppocrv5_mobile_det.rten",
+        "ppocrv5_rec_ta.rten",
+        "ppocrv5_dict_ta.txt",
         "PP-OCRv5 泰米尔语",
     ),
     (
-        DET_MODEL,
-        "te_PP-OCRv5_mobile_rec_infer.mnn",
-        "ppocr_keys_te.txt",
+        "ppocrv5_mobile_det.rten",
+        "ppocrv5_rec_te.rten",
+        "ppocrv5_dict_te.txt",
         "PP-OCRv5 泰卢固语",
     ),
     (
-        DET_MODEL,
-        "th_PP-OCRv5_mobile_rec_infer.mnn",
-        "ppocr_keys_th.txt",
+        "ppocrv5_mobile_det.rten",
+        "ppocrv5_rec_th.rten",
+        "ppocrv5_dict_th.txt",
         "PP-OCRv5 泰语",
     ),
 ];
@@ -162,9 +167,9 @@ struct ResolvedModels {
     rec: PathBuf,
     /// 字符字典文件（绝对路径）。
     keys: PathBuf,
-    /// 家族标签（设置页展示用，如 `PP-OCRv6 small` / `自定义组合`）。
+    /// 家族标签（设置页展示用，如 `PP-OCRv6 tiny` / `自定义组合`）。
     label: String,
-    /// 三件套所在目录。
+    /// 三件套所在目录（同时用作 rusto 的 `model_path` / `cache_dir`）。
     dir: PathBuf,
 }
 
@@ -174,13 +179,13 @@ struct ResolvedModels {
 /// `scripts/download-ocr-models.ps1`，缺文件时 `include_bytes!` 直接编译失败
 /// （这是有意的：发版包不允许静默缺模型）。
 #[cfg(feature = "bundled-ocr-models")]
-const BUNDLED_DET_MODEL: &[u8] = include_bytes!("../assets/ocr-models/PP-OCRv5_mobile_det.mnn");
+const BUNDLED_DET_MODEL: &[u8] = include_bytes!("../assets/ocr-models/ppocrv6_tiny_det.rten");
 /// 内嵌模型字节：识别模型（见 [`BUNDLED_DET_MODEL`] 的下载说明）。
 #[cfg(feature = "bundled-ocr-models")]
-const BUNDLED_REC_MODEL: &[u8] = include_bytes!("../assets/ocr-models/PP-OCRv5_mobile_rec.mnn");
+const BUNDLED_REC_MODEL: &[u8] = include_bytes!("../assets/ocr-models/ppocrv6_tiny_rec.rten");
 /// 内嵌模型字节：字符字典（见 [`BUNDLED_DET_MODEL`] 的下载说明）。
 #[cfg(feature = "bundled-ocr-models")]
-const BUNDLED_KEYS_FILE: &[u8] = include_bytes!("../assets/ocr-models/ppocr_keys_v5.txt");
+const BUNDLED_KEYS_FILE: &[u8] = include_bytes!("../assets/ocr-models/ppocrv6_dict.txt");
 
 /// OCR 识别出的一行：文本 + 置信度 + 图片像素坐标框（可直接落成 `Shape::Text`）。
 #[derive(Clone, Debug)]
@@ -281,7 +286,7 @@ fn find_trio(dir: &Path) -> Option<ResolvedModels> {
             });
         }
     }
-    // 通用兜底：文件名含 det / rec 的各一个 mnn，加含 key 的一个 txt。
+    // 通用兜底：文件名含 det / rec 的 .rten 或 .mnn 各一个，加含 dict / key 的一个 .txt。
     // 大小写不敏感（上游偶有大小写差异）；数量不是恰好各一就不认。
     let entries = std::fs::read_dir(dir)
         .ok()?
@@ -300,11 +305,11 @@ fn find_trio(dir: &Path) -> Option<ResolvedModels> {
             .file_name()
             .map(|name| name.to_string_lossy().to_lowercase())
             .unwrap_or_default();
-        if name.ends_with(".mnn") && name.contains("det") {
+        if (name.ends_with(".rten") || name.ends_with(".mnn")) && name.contains("det") {
             dets.push(path);
-        } else if name.ends_with(".mnn") && name.contains("rec") {
+        } else if (name.ends_with(".rten") || name.ends_with(".mnn")) && name.contains("rec") {
             recs.push(path);
-        } else if name.ends_with(".txt") && name.contains("key") {
+        } else if name.ends_with(".txt") && (name.contains("dict") || name.contains("key")) {
             keys.push(path);
         }
     }
@@ -386,103 +391,155 @@ pub fn models_available() -> bool {
 }
 
 /// 全局 OCR 引擎：首次调用时加载模型，之后常驻复用。
-static ENGINE: OnceLock<ocr_rs::OcrEngine> = OnceLock::new();
+static ENGINE: OnceLock<Arc<RustO>> = OnceLock::new();
 
-/// 截图向检测参数：默认参数为通用文档调优，在密排小字截图上框偏大、易并行.
+/// 用三件套构造 rusto 初始化配置。
 ///
-/// - 长边 1600（默认 960 会把大截图缩小，小字糊掉；单次识别可接受这点耗时）；
-/// - 双阈值收紧（0.6 / 0.4），弱响应不参与成框，并行减少；
-/// - `unclip_ratio` 1.5 → 1.2：Vatti 外扩是框偏大的主因；
-/// - `box_border` 5 → 2：每框固定 padding，能省则省。
-fn det_options() -> ocr_rs::DetOptions {
-    ocr_rs::DetOptions {
-        max_side_len: 1600,
-        box_threshold: 0.6,
-        score_threshold: 0.4,
-        unclip_ratio: 1.2,
-        box_border: 2,
+/// 显式给出检测 / 识别 / 字典三个文件绝对路径，使引擎完全离线加载：
+/// 即使目录里是自定义文件名或手动指定的小语种模型，也不会退回缓存目录或触发联网下载。
+fn init_config(models: &ResolvedModels) -> InitializeConfig {
+    let dir = models.dir.to_string_lossy().into_owned();
+    InitializeConfig {
+        model_path: Some(dir.clone()),
+        cache_dir: Some(dir),
+        detection: Some(DetectionConfig {
+            model_path: Some(models.det.to_string_lossy().into_owned()),
+            ..Default::default()
+        }),
+        recognition: Some(RecognitionConfig {
+            model_path: Some(models.rec.to_string_lossy().into_owned()),
+            dict_path: Some(models.keys.to_string_lossy().into_owned()),
+            ..Default::default()
+        }),
         ..Default::default()
     }
 }
 
+/// 内嵌模型落盘：rusto 只从文件加载权重，故把 `include_bytes!` 写到临时目录再交给引擎。
+///
+/// 已落盘且长度与内嵌一致时跳过写入，避免每次启动重复写 6MB；
+/// 版本更新后长度变化会自动覆盖。目录名与 rucap 区分，避免两程序互相覆盖。
+#[cfg(feature = "bundled-ocr-models")]
+fn bundled_models() -> anyhow::Result<ResolvedModels> {
+    let dir = std::env::temp_dir().join("rupix-ocr-models");
+    let files: [(&str, &[u8]); 3] = [
+        (DET_MODEL, BUNDLED_DET_MODEL),
+        (REC_MODEL, BUNDLED_REC_MODEL),
+        (KEYS_FILE, BUNDLED_KEYS_FILE),
+    ];
+    for (name, bytes) in files {
+        let path = dir.join(name);
+        let fresh = std::fs::metadata(&path)
+            .map(|meta| meta.len() == bytes.len() as u64)
+            .unwrap_or(false);
+        if !fresh {
+            std::fs::create_dir_all(&dir)
+                .map_err(|error| anyhow::anyhow!("创建 OCR 内置模型缓存目录失败：{error}"))?;
+            std::fs::write(&path, bytes)
+                .map_err(|error| anyhow::anyhow!("释放 OCR 内置模型失败：{error}"))?;
+        }
+    }
+    Ok(ResolvedModels {
+        det: dir.join(DET_MODEL),
+        rec: dir.join(REC_MODEL),
+        keys: dir.join(KEYS_FILE),
+        label: "PP-OCRv6 tiny（内嵌）".to_string(),
+        dir,
+    })
+}
+
 /// 获取全局引擎（首次初始化；模型缺失 / 加载失败返回错误，且失败不缓存，下次可重试）。
-fn engine() -> anyhow::Result<&'static ocr_rs::OcrEngine> {
+fn engine() -> anyhow::Result<&'static RustO> {
     // 缓存命中直接返回。
     if let Some(engine) = ENGINE.get() {
-        return Ok(engine);
+        return Ok(engine.as_ref());
     }
-    let config = ocr_rs::OcrEngineConfig::new().with_det_options(det_options());
-    // 外置优先：环境变量 / 设置自定义 / sidecar 允许发版后换模型版本，无需重编。
-    if let Some(resolved) = resolve_external() {
-        // 未初始化则加载；`set` 竞败（多线程同时点识别）时用胜者实例。
-        let fresh =
-            ocr_rs::OcrEngine::new(&resolved.det, &resolved.rec, &resolved.keys, Some(config))
-                .map_err(|error| {
-                    anyhow::anyhow!("OCR 引擎加载失败（{}）：{error}", resolved.label)
-                })?;
-        let _ = ENGINE.set(fresh);
-        return ENGINE
-            .get()
-            .ok_or_else(|| anyhow::anyhow!("OCR 引擎初始化失败"));
-    }
-    // 外置缺失时走内嵌字节（仅 bundled 特性编译，未开启则报错指路）。
-    #[cfg(feature = "bundled-ocr-models")]
-    {
-        // 内存加载：`from_bytes` 与文件加载同精度，只是省掉落盘查找。
-        let fresh = ocr_rs::OcrEngine::from_bytes(
-            BUNDLED_DET_MODEL,
-            BUNDLED_REC_MODEL,
-            BUNDLED_KEYS_FILE,
-            Some(config),
-        )
-        .map_err(|error| anyhow::anyhow!("OCR 内置模型加载失败：{error}"))?;
-        let _ = ENGINE.set(fresh);
-        return ENGINE
-            .get()
-            .ok_or_else(|| anyhow::anyhow!("OCR 引擎初始化失败"));
-    }
-    #[cfg(not(feature = "bundled-ocr-models"))]
-    {
-        // 非内嵌包且外置全缺：只提醒模型不存在（去哪找模型见设置页）。
-        let tried: Vec<String> = candidate_dirs()
-            .iter()
-            .map(|dir| dir.display().to_string())
-            .collect();
-        anyhow::bail!(
-            "未找到 OCR 模型（已查找：{}）。请在设置 → OCR 模型中指定三个模型文件，或用 RUPIX_OCR_MODELS 环境变量指定目录",
-            tried.join("；")
-        );
-    }
+    // 手动指定三文件 / 默认目录自动发现优先；全缺时走内嵌字节（仅 bundled 特性编译）。
+    let models = match resolve_external() {
+        Some(resolved) => resolved,
+        None => {
+            #[cfg(feature = "bundled-ocr-models")]
+            {
+                bundled_models()?
+            }
+            #[cfg(not(feature = "bundled-ocr-models"))]
+            {
+                let tried: Vec<String> = candidate_dirs()
+                    .iter()
+                    .map(|dir| dir.display().to_string())
+                    .collect();
+                anyhow::bail!(
+                    "未找到 OCR 模型（已查找：{}）。请在设置 → OCR 模型中指定三个模型文件，或用 RUPIX_OCR_MODELS 环境变量指定目录",
+                    tried.join("；")
+                );
+            }
+        }
+    };
+    // 注册纯 Rust 推理后端（rten），再构造引擎；`set` 竞败（多线程同时点识别）时用胜者实例。
+    // RustO::initialize 本身返回 Arc<Self>（内部已用 Mutex 包装会话）。
+    rusto::init();
+    let fresh = RustO::initialize(init_config(&models))
+        .map_err(|error| anyhow::anyhow!("OCR 引擎加载失败（{}）：{error}", models.label))?;
+    let _ = ENGINE.set(fresh);
+    ENGINE
+        .get()
+        .map(|engine| engine.as_ref())
+        .ok_or_else(|| anyhow::anyhow!("OCR 引擎初始化失败"))
 }
 
 /// 识别整张底图并过滤，返回可直接展示 / 落标注的行。
 ///
 /// # 注意
-/// 阻塞调用（单张大图约 0.6s），必须在后台线程执行，禁止在 UI 线程直接调用。
+/// 阻塞调用（单张大图约 0.5–1.5s），必须在后台线程执行，禁止在 UI 线程直接调用。
 pub fn recognize_image(img: &RgbaImage) -> anyhow::Result<Vec<OcrLine>> {
-    // ocr-rs 吃 DynamicImage；底图本就是 Rgba8，零拷贝包一层即可。
-    let input = image::DynamicImage::ImageRgba8(img.clone());
     let engine = engine()?;
-    let items = engine
-        .recognize(&input)
+    let (width, height) = (img.width(), img.height());
+    if width == 0 || height == 0 {
+        return Ok(Vec::new());
+    }
+    // rusto 的 RGB 接口吃 24-bit 交错像素；把 RGBA 去掉 alpha。
+    let stride = width as usize * 3;
+    let mut rgb = Vec::with_capacity(stride * height as usize);
+    for pixel in img.as_raw().as_chunks::<4>().0 {
+        rgb.push(pixel[0]);
+        rgb.push(pixel[1]);
+        rgb.push(pixel[2]);
+    }
+    let options = OcrRunOptions {
+        output: OutputGranularity::Lines,
+        ..Default::default()
+    };
+    let result = engine
+        .detect_text_rgb(rgb, width, height, stride as u64, options)
         .map_err(|error| anyhow::anyhow!("OCR 识别失败：{error}"))?;
-    // 检测框坐标系与输入图同尺寸（图片像素），直接映射，无需换算。
-    let lines = items
-        .into_iter()
-        .map(|item| {
-            let rect = &item.bbox.rect;
-            OcrLine {
-                text: item.text.trim().to_string(),
-                confidence: item.confidence,
-                rect: PixelRect::new(
-                    (rect.left() as f32).max(0.0),
-                    (rect.top() as f32).max(0.0),
-                    rect.width() as f32,
-                    rect.height() as f32,
-                ),
-            }
-        })
-        .collect();
+    let lines = match result {
+        DetectTextResult::Structured { results } => results
+            .into_iter()
+            .map(|item| {
+                let frame = item.frame;
+                OcrLine {
+                    text: item.text.trim().to_string(),
+                    confidence: item.score,
+                    rect: PixelRect::new(
+                        frame.left.max(0.0),
+                        frame.top.max(0.0),
+                        frame.width,
+                        frame.height,
+                    ),
+                }
+            })
+            .collect(),
+        // Lines 粒度下不会返回 Spatial；即便降级，也只取非空文本并给满置信度兜底。
+        DetectTextResult::Spatial { text } => text
+            .lines()
+            .map(|line| OcrLine {
+                text: line.trim().to_string(),
+                confidence: 1.0,
+                rect: PixelRect::new(0.0, 0.0, 0.0, 0.0),
+            })
+            .filter(|line| !line.text.is_empty())
+            .collect(),
+    };
     Ok(filter_lines(lines))
 }
 
@@ -615,31 +672,31 @@ mod tests {
         // 已知家族：默认三件套命中首项。
         let known = root.join("known");
         touch(&known, &[DET_MODEL, REC_MODEL, KEYS_FILE]);
-        assert_eq!(find_trio(&known).unwrap().label, "PP-OCRv5 mobile");
+        assert_eq!(find_trio(&known).unwrap().label, "PP-OCRv6 tiny");
         // 通用兜底：表外名字但检测 / 识别 / 字典各一。
         let custom = root.join("custom");
-        touch(&custom, &["foo_det.mnn", "foo_rec.mnn", "foo_keys.txt"]);
+        touch(&custom, &["foo_det.rten", "foo_rec.rten", "foo_dict.txt"]);
         assert_eq!(find_trio(&custom).unwrap().label, "自定义组合");
         // 小语种：文件名全不一样，表内命中带出家族名。
         let latin = root.join("latin");
         touch(
             &latin,
             &[
-                DET_MODEL,
-                "latin_PP-OCRv5_mobile_rec_infer.mnn",
-                "ppocr_keys_latin.txt",
+                "ppocrv5_mobile_det.rten",
+                "ppocrv5_rec_latin.rten",
+                "ppocrv5_dict_latin.txt",
             ],
         );
         assert_eq!(find_trio(&latin).unwrap().label, "PP-OCRv5 拉丁语");
         // 缺字典：只有两件，不认。
         let partial = root.join("partial");
-        touch(&partial, &["foo_det.mnn", "foo_rec.mnn"]);
+        touch(&partial, &["foo_det.rten", "foo_rec.rten"]);
         assert!(find_trio(&partial).is_none());
         // 歧义：两个检测模型并存，不认。
         let ambiguous = root.join("ambiguous");
         touch(
             &ambiguous,
-            &["a_det.mnn", "b_det.mnn", "a_rec.mnn", "a_keys.txt"],
+            &["a_det.rten", "b_det.rten", "a_rec.rten", "a_dict.txt"],
         );
         assert!(find_trio(&ambiguous).is_none());
         // 空目录：不认。

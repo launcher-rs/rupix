@@ -139,17 +139,18 @@ rupix --version                       # 显示版本
 3. exe 旁的 `models/`（常规发行包自带；开发期由 `build.rs` 从 `assets/ocr-models/` 同步）；
 4. 当前工作目录的 `models/`；调试构建再回退到包根 `assets/ocr-models/`。
 
-默认三件套约 21MB，已随仓库提供。需要换模型或补小语种时，用
-`scripts/download-ocr-models.ps1` 从官方模型库下载；设置页里也有下载地址与复制按钮。
+默认用 PP-OCRv6 tiny 三件套（约 6.4MB），已随仓库提供；引擎为纯 Rust 的
+[rusto-rs](https://crates.io/crates/rusto-rs)（与 rujian / rucap 同源），无需 C++ 工具链。
+需要换模型或补小语种时，用 `scripts/download-ocr-models.ps1` 从 rusto 官方模型库或
+国内镜像下载；设置页里也有下载地址与复制按钮。
 
 ## 从源码构建
 
 环境要求：
 
 - Rust stable（`edition = "2024"`，建议最新稳定版）；
-- LLVM / libclang（`ocr-rs` 经 bindgen 绑定 MNN，构建时需要）；
 - Windows：MSVC 工具链，`.cargo/config.toml` 已配置静态 CRT；
-- Linux：`libclang-dev libwayland-dev libxkbcommon-dev libxkbcommon-x11-dev libx11-dev
+- Linux：`libwayland-dev libxkbcommon-dev libxkbcommon-x11-dev libx11-dev
   libx11-xcb-dev libxcb1-dev libasound2-dev libudev-dev`。
 
 ```bash
@@ -163,9 +164,7 @@ cargo run --features bundled-ocr-models   # 体验单文件内嵌 OCR 的形态
 - **不要用 `cargo run` 日常截图**：debug 构建没有优化，4K 冻结帧的推流、解码、裁剪与烧录
   会慢一到两个数量级，拖拽和取色都会掉帧；只用它验证逻辑，体验请用 release 构建。
 - 提交前确保 `cargo fmt --check`、`cargo clippy -- -D warnings`、`cargo test` 通过。
-- 在 PowerShell 7 下构建若遇到 ocr-rs 解压失败，换 cmd / Windows PowerShell 5.1，
-  或预置 `%USERPROFILE%\.cargo\registry\src\<镜像>\ocr-rs-<版本>\3rd_party\prebuilt\...` 缓存
-  （详见仓库 Issue 与 `ocr-rs` 构建脚本）。
+- OCR 推理为纯 Rust 实现（rusto-rs），不再需要 LLVM / libclang 或 MNN 预编译包。
 - 维护者的 CI 与发版流程见 [docs/RELEASING.md](docs/RELEASING.md)。
 
 ## 项目结构
@@ -200,7 +199,7 @@ rupix/
 ```
 
 技术栈：Rust + [rgpui](https://crates.io/crates/rgpui)（UI / 窗口）+
-`image`（编解码 / 裁剪）、`ab_glyph`（文字烧录）、`ocr-rs`（MNN 离线 OCR）。
+`image`（编解码 / 裁剪）、`ab_glyph`（文字烧录）、`rusto-rs`（纯 Rust 离线 OCR）。
 
 ## 常见问题
 

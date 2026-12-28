@@ -1247,7 +1247,7 @@ impl RupixApp {
                         view.clone(),
                     )),
             )
-            // 自有模型库行：地址文本 + 复制链接按钮。
+            // 国内镜像行：地址文本 + 复制链接按钮。
             .child(
                 div()
                     .text_xs()

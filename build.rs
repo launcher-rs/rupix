@@ -5,9 +5,9 @@
 
 /// OCR 默认三件套文件名（与 `src/ocr.rs` 的默认三件套同名，改名需两边同步）。
 const OCR_MODELS: &[&str] = &[
-    "PP-OCRv5_mobile_det.mnn",
-    "PP-OCRv5_mobile_rec.mnn",
-    "ppocr_keys_v5.txt",
+    "ppocrv6_tiny_det.rten",
+    "ppocrv6_tiny_rec.rten",
+    "ppocrv6_dict.txt",
 ];
 
 /// 入口：Windows 嵌图标 + 全平台同步 OCR 模型。
@@ -29,7 +29,7 @@ fn main() {
 ///
 /// 查找优先级 exe 旁最高（见 `src/ocr.rs`），开发期 exe 在 `target/<profile>/` 下，
 /// 这里保证该位置恒有模型可用；发版时随安装包把 `models` 目录放 exe 旁即可。
-/// 仅当目标缺失或大小不一致才拷贝（约 21MB，避免每次构建都复制）。
+/// 仅当目标缺失或大小不一致才拷贝（约 6.4MB，避免每次构建都复制）。
 fn stage_ocr_models() {
     // OUT_DIR 固定布局：`$profile/build/<包>-<哈希>/out`，上溯三级即输出目录。
     let Ok(out_dir) = std::env::var("OUT_DIR") else {

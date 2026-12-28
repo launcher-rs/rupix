@@ -1,9 +1,9 @@
-//! OCR 接入 spike：验证 ocr-rs（PP-OCRv5 mobile + MNN）在本机的构建与识别效果。
+//! OCR 接入 spike：验证 rusto-rs（PP-OCRv6 tiny + 纯 Rust 推理）多线程共享与识别效果。
 //!
 //! - 模型用仓库内提交的 `assets/ocr-models/`（det / rec / 字典三件套）；
 //! - 用法：`cargo run --example ocr_spike [图片路径...]`，默认跑 `temp/1.png` 与 `temp/22.png`；
 //! - 输出：引擎加载耗时、冷 / 热推理耗时、每行文本 + 置信度 + 文本框，
-//!   并用多线程并发识别验证 `OcrEngine` 是否 `Send + Sync`。
+//!   并用多线程并发识别验证 `ffi_bindgen::RustO` 是否 `Send + Sync`。
 //! - 额外输出 `temp/ocr-overlay-<名>.png`：红框 = 检测框，白块 = 拟合文字块，
 //!   肉眼判断行间是否打架（viewer overlay 的等比几何预览，不含遮罩与字体渲染）。
 
@@ -12,23 +12,15 @@ use std::time::Instant;
 
 use ab_glyph::{Font, FontVec, PxScale, ScaleFont as _};
 use image::{Rgba, RgbaImage};
+use rusto::ffi_bindgen::{
+    DetectTextResult, DetectionConfig, InitializeConfig, OcrRunOptions, OutputGranularity,
+    RecognitionConfig, RustO, TextResult,
+};
 
 /// 模型目录（相对包根目录，`cargo run --example` 的工作目录即包根；仓库内提交的默认模型）。
 const MODELS_DIR: &str = "assets/ocr-models";
 /// spike 默认测试图（真实截图）。
 const DEFAULT_IMAGES: &[&str] = &["temp/1.png", "temp/22.png"];
-
-/// 截图向检测参数（与 `src/ocr.rs::det_options` 同步，spike 结果才有代表性）。
-fn det_options() -> ocr_rs::DetOptions {
-    ocr_rs::DetOptions {
-        max_side_len: 1600,
-        box_threshold: 0.6,
-        score_threshold: 0.4,
-        unclip_ratio: 1.2,
-        box_border: 2,
-        ..Default::default()
-    }
-}
 
 /// 量一行文本在指定字号下的 advance 总宽（与 viewer 拟合侧同算法）。
 fn measure_width(font: &FontVec, content: &str, size: f32) -> f32 {
@@ -69,18 +61,13 @@ fn hollow_rect(img: &mut RgbaImage, x: f32, y: f32, w: f32, h: f32, color: Rgba<
 /// 写 overlay 几何预览：白块 = 拟合后文字块，红框 = 检测框。白块压住红框下沿 / 漫出行间即有问题。
 fn write_overlay_preview(
     src_path: &str,
-    items: &[ocr_rs::OcrResult_],
+    items: &[TextResult],
     font: &FontVec,
 ) -> anyhow::Result<()> {
     let mut img = image::open(src_path)?.into_rgba8();
     for item in items {
-        let r = &item.bbox.rect;
-        let (x, y, w, h) = (
-            r.left() as f32,
-            r.top() as f32,
-            r.width() as f32,
-            r.height() as f32,
-        );
+        let r = &item.frame;
+        let (x, y, w, h) = (r.left, r.top, r.width, r.height);
         let measured = measure_width(font, item.text.trim(), h);
         let size = fit_size(measured, w, h);
         let fitted_w = if h > 0.0 { measured * size / h } else { 0.0 };
@@ -97,17 +84,37 @@ fn write_overlay_preview(
     Ok(())
 }
 
-/// 在工作线程里跑识别：能编译即证明 `OcrEngine: Send + Sync`。
+/// 在工作线程里跑识别：能编译即证明 `RustO: Send + Sync`。
 fn recognize_on_threads(
-    engine: Arc<ocr_rs::OcrEngine>,
-    images: Vec<image::DynamicImage>,
-) -> Vec<anyhow::Result<Vec<ocr_rs::OcrResult_>>> {
-    // 每张图一个线程，共享同一个引擎实例。
+    engine: Arc<RustO>,
+    images: Vec<RgbaImage>,
+) -> Vec<anyhow::Result<Vec<TextResult>>> {
+    // 每张图一个线程，共享同一个引擎实例；rusto 的 RGB 接口吃 24-bit 交错像素。
     let handles: Vec<_> = images
         .into_iter()
         .map(|img| {
             let engine = engine.clone();
-            std::thread::spawn(move || engine.recognize(&img).map_err(anyhow::Error::from))
+            std::thread::spawn(move || {
+                let (width, height) = (img.width(), img.height());
+                let stride = width as usize * 3;
+                let mut rgb = Vec::with_capacity(stride * height as usize);
+                for pixel in img.as_raw().as_chunks::<4>().0 {
+                    rgb.push(pixel[0]);
+                    rgb.push(pixel[1]);
+                    rgb.push(pixel[2]);
+                }
+                let options = OcrRunOptions {
+                    output: OutputGranularity::Lines,
+                    ..Default::default()
+                };
+                let result = engine
+                    .detect_text_rgb(rgb, width, height, stride as u64, options)
+                    .map_err(anyhow::Error::from)?;
+                Ok(match result {
+                    DetectTextResult::Structured { results } => results,
+                    DetectTextResult::Spatial { .. } => Vec::new(),
+                })
+            })
         })
         .collect();
     handles
@@ -125,15 +132,24 @@ fn main() -> anyhow::Result<()> {
         args
     };
 
-    // 引擎加载计时（包含 MNN 会话创建，正常只需一次）。
+    // 引擎加载计时（纯 Rust 会话创建，正常只需一次）。
     let t0 = Instant::now();
-    let config = ocr_rs::OcrEngineConfig::new().with_det_options(det_options());
-    let engine = Arc::new(ocr_rs::OcrEngine::new(
-        format!("{MODELS_DIR}/PP-OCRv5_mobile_det.mnn"),
-        format!("{MODELS_DIR}/PP-OCRv5_mobile_rec.mnn"),
-        format!("{MODELS_DIR}/ppocr_keys_v5.txt"),
-        Some(config),
-    )?);
+    rusto::init();
+    let dir = MODELS_DIR.to_string();
+    let engine = RustO::initialize(InitializeConfig {
+        model_path: Some(dir.clone()),
+        cache_dir: Some(dir),
+        detection: Some(DetectionConfig {
+            model_path: Some(format!("{MODELS_DIR}/ppocrv6_tiny_det.rten")),
+            ..Default::default()
+        }),
+        recognition: Some(RecognitionConfig {
+            model_path: Some(format!("{MODELS_DIR}/ppocrv6_tiny_rec.rten")),
+            dict_path: Some(format!("{MODELS_DIR}/ppocrv6_dict.txt")),
+            ..Default::default()
+        }),
+        ..Default::default()
+    })?;
     println!("引擎加载耗时：{:?}", t0.elapsed());
 
     // 图片解码（Rupix 底图本就是内存里的 RgbaImage，这里走文件仅为 spike 方便）。
@@ -146,7 +162,7 @@ fn main() -> anyhow::Result<()> {
             Ok(img) => {
                 println!("{p}：{}x{}", img.width(), img.height(),);
                 paths.push(p.clone());
-                images.push(img);
+                images.push(img.into_rgba8());
             }
         }
     }
@@ -186,10 +202,10 @@ fn main() -> anyhow::Result<()> {
             for item in &items {
                 println!(
                     "  [{:.0}%] {} @({:.0},{:.0})",
-                    item.confidence * 100.0,
+                    item.score * 100.0,
                     item.text,
-                    item.bbox.rect.left(),
-                    item.bbox.rect.top(),
+                    item.frame.left,
+                    item.frame.top,
                 );
             }
         }
