@@ -17,7 +17,7 @@
 //!   与 `shapes` 同一坐标系，可直接落成文字标注。
 
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, OnceLock};
+use std::sync::{Arc, RwLock};
 
 use image::RgbaImage;
 use rusto::ffi_bindgen::{
@@ -173,6 +173,13 @@ struct ResolvedModels {
     dir: PathBuf,
 }
 
+/// 内嵌模型落盘目录（外置模型缺失时的兜底位置，与 [`bundled_models`] 共用）。
+/// 目录名与 rucap 区分，避免两程序互相覆盖。
+#[cfg(feature = "bundled-ocr-models")]
+fn bundled_models_dir() -> PathBuf {
+    std::env::temp_dir().join("rupix-ocr-models")
+}
+
 /// 内嵌模型字节：仅 `bundled-ocr-models` 特性开启时编译。
 ///
 /// 三件套已进仓库（`assets/ocr-models/`）；更新版本才需跑
@@ -246,21 +253,27 @@ pub fn custom_model_files() -> Option<(PathBuf, PathBuf, PathBuf)> {
 }
 
 /// 持久化手动指定的三件套文件（None 表示该项未设置，写入失败仅忽略）。
+///
+/// 保存后立即失效已缓存的引擎，使新模型在当前进程内直接生效、无需重启。
 pub fn store_custom_model_files(det: Option<&Path>, rec: Option<&Path>, keys: Option<&Path>) {
     config::update(|cfg| {
         cfg.ocr.det = det.map(Path::to_path_buf);
         cfg.ocr.rec = rec.map(Path::to_path_buf);
         cfg.ocr.keys = keys.map(Path::to_path_buf);
     });
+    invalidate_engine();
 }
 
 /// 清除手动指定的三件套，恢复自动查找。
+///
+/// 与 [`store_custom_model_files`] 一样失效引擎缓存，让恢复后的模型立即生效。
 pub fn clear_custom_model_files() {
     config::update(|cfg| {
         cfg.ocr.det = None;
         cfg.ocr.rec = None;
         cfg.ocr.keys = None;
     });
+    invalidate_engine();
 }
 
 /// 文件可用（存在且非空）：设置页选文件时过滤占位空文件用。
@@ -356,8 +369,21 @@ fn resolve_external() -> Option<ResolvedModels> {
 }
 
 /// 当前实际生效的模型标签：设置页展示用，无则返回 `None`。
+///
+/// 外置优先（与 [`engine`] 一致）；外置全缺且开启内嵌特性时返回内嵌缓存信息，
+/// 避免内嵌版部署到用户机器后设置页误报「模型缺失」。
 pub fn active_models_info() -> Option<(String, PathBuf)> {
-    resolve_external().map(|resolved| (resolved.label, resolved.dir))
+    if let Some(resolved) = resolve_external() {
+        return Some((resolved.label, resolved.dir));
+    }
+    #[cfg(feature = "bundled-ocr-models")]
+    {
+        Some(("PP-OCRv6 tiny（内嵌）".to_string(), bundled_models_dir()))
+    }
+    #[cfg(not(feature = "bundled-ocr-models"))]
+    {
+        None
+    }
 }
 
 /// 设置页展示的三文件（检测 / 识别 / 字典各一，缺位为 `None`）。
@@ -390,8 +416,16 @@ pub fn models_available() -> bool {
     resolve_external().is_some()
 }
 
-/// 全局 OCR 引擎：首次调用时加载模型，之后常驻复用。
-static ENGINE: OnceLock<Arc<RustO>> = OnceLock::new();
+/// 全局 OCR 引擎：懒加载并常驻复用；切换模型时经 [`invalidate_engine`] 失效重建。
+static ENGINE: RwLock<Option<Arc<RustO>>> = RwLock::new(None);
+
+/// 失效已缓存的 OCR 引擎，使下一次识别按当前模型重新加载（无需重启程序）。
+///
+/// 仅清空缓存；正在进行的识别仍持有旧 `Arc` 直到结束，不会被中途打断。
+pub fn invalidate_engine() {
+    let mut guard = ENGINE.write().unwrap_or_else(|error| error.into_inner());
+    *guard = None;
+}
 
 /// 用三件套构造 rusto 初始化配置。
 ///
@@ -417,11 +451,13 @@ fn init_config(models: &ResolvedModels) -> InitializeConfig {
 
 /// 内嵌模型落盘：rusto 只从文件加载权重，故把 `include_bytes!` 写到临时目录再交给引擎。
 ///
-/// 已落盘且长度与内嵌一致时跳过写入，避免每次启动重复写 6MB；
-/// 版本更新后长度变化会自动覆盖。目录名与 rucap 区分，避免两程序互相覆盖。
+/// 缓存内容与内嵌字节完全一致时跳过写入，避免每次启动重复写 6MB；
+/// 内容过期或损坏时先写带进程号的临时文件再原子替换，防止多进程同时启动留下半截文件。
 #[cfg(feature = "bundled-ocr-models")]
 fn bundled_models() -> anyhow::Result<ResolvedModels> {
-    let dir = std::env::temp_dir().join("rupix-ocr-models");
+    let dir = bundled_models_dir();
+    std::fs::create_dir_all(&dir)
+        .map_err(|error| anyhow::anyhow!("创建 OCR 内置模型缓存目录失败：{error}"))?;
     let files: [(&str, &[u8]); 3] = [
         (DET_MODEL, BUNDLED_DET_MODEL),
         (REC_MODEL, BUNDLED_REC_MODEL),
@@ -429,14 +465,23 @@ fn bundled_models() -> anyhow::Result<ResolvedModels> {
     ];
     for (name, bytes) in files {
         let path = dir.join(name);
-        let fresh = std::fs::metadata(&path)
-            .map(|meta| meta.len() == bytes.len() as u64)
+        // 比对完整内容而不只是长度：长度碰巧相同但缓存损坏时也能自愈。
+        let fresh = std::fs::read(&path)
+            .map(|data| data == bytes)
             .unwrap_or(false);
-        if !fresh {
-            std::fs::create_dir_all(&dir)
-                .map_err(|error| anyhow::anyhow!("创建 OCR 内置模型缓存目录失败：{error}"))?;
-            std::fs::write(&path, bytes)
-                .map_err(|error| anyhow::anyhow!("释放 OCR 内置模型失败：{error}"))?;
+        if fresh {
+            continue;
+        }
+        let tmp = dir.join(format!("{name}.{}.tmp", std::process::id()));
+        std::fs::write(&tmp, bytes)
+            .map_err(|error| anyhow::anyhow!("释放 OCR 内置模型失败：{error}"))?;
+        // Windows 的 rename 不能覆盖已存在目标，先删旧文件再原子改名。
+        if path.exists() {
+            let _ = std::fs::remove_file(&path);
+        }
+        if let Err(error) = std::fs::rename(&tmp, &path) {
+            let _ = std::fs::remove_file(&tmp);
+            return Err(anyhow::anyhow!("替换 OCR 内置模型缓存失败：{error}"));
         }
     }
     Ok(ResolvedModels {
@@ -449,10 +494,14 @@ fn bundled_models() -> anyhow::Result<ResolvedModels> {
 }
 
 /// 获取全局引擎（首次初始化；模型缺失 / 加载失败返回错误，且失败不缓存，下次可重试）。
-fn engine() -> anyhow::Result<&'static RustO> {
-    // 缓存命中直接返回。
-    if let Some(engine) = ENGINE.get() {
-        return Ok(engine.as_ref());
+fn engine() -> anyhow::Result<Arc<RustO>> {
+    // 读锁命中直接克隆 Arc 返回，释放锁后再做识别，不阻塞模型切换。
+    if let Some(engine) = ENGINE
+        .read()
+        .unwrap_or_else(|error| error.into_inner())
+        .as_ref()
+    {
+        return Ok(Arc::clone(engine));
     }
     // 手动指定三文件 / 默认目录自动发现优先；全缺时走内嵌字节（仅 bundled 特性编译）。
     let models = match resolve_external() {
@@ -475,16 +524,17 @@ fn engine() -> anyhow::Result<&'static RustO> {
             }
         }
     };
-    // 注册纯 Rust 推理后端（rten），再构造引擎；`set` 竞败（多线程同时点识别）时用胜者实例。
+    // 注册纯 Rust 推理后端（rten），再构造引擎；写锁竞败（多线程同时点识别）时复用胜者实例。
     // RustO::initialize 本身返回 Arc<Self>（内部已用 Mutex 包装会话）。
     rusto::init();
     let fresh = RustO::initialize(init_config(&models))
         .map_err(|error| anyhow::anyhow!("OCR 引擎加载失败（{}）：{error}", models.label))?;
-    let _ = ENGINE.set(fresh);
-    ENGINE
-        .get()
-        .map(|engine| engine.as_ref())
-        .ok_or_else(|| anyhow::anyhow!("OCR 引擎初始化失败"))
+    let mut guard = ENGINE.write().unwrap_or_else(|error| error.into_inner());
+    if let Some(engine) = guard.as_ref() {
+        return Ok(Arc::clone(engine));
+    }
+    *guard = Some(Arc::clone(&fresh));
+    Ok(fresh)
 }
 
 /// 识别整张底图并过滤，返回可直接展示 / 落标注的行。
@@ -704,5 +754,32 @@ mod tests {
         touch(&empty, &[]);
         assert!(find_trio(&empty).is_none());
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// 离线端到端回归：真实加载仓库内三件套、跑通识别与引擎失效重建。
+    ///
+    /// 走完整链路（模型解析 → 初始化 → RGB 转换 → 推理 → 过滤），再
+    /// [`invalidate_engine`] 验证换模型后无需重启即可重建。需真实推理，用
+    /// `cargo test -- --ignored` 单独跑。
+    #[test]
+    #[ignore = "需要真实模型文件与约 0.2s 推理，常规单测跳过"]
+    fn recognize_blank_image_offline_and_reload() {
+        let dir = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("assets/ocr-models");
+        let models = find_trio(&dir).expect("仓库内应自带默认三件套");
+        assert_eq!(models.label, "PP-OCRv6 tiny");
+        let blank = RgbaImage::from_pixel(64, 64, image::Rgba([255, 255, 255, 255]));
+        // 首次识别：走全局引擎懒加载。
+        assert!(
+            recognize_image(&blank)
+                .expect("空白图离线识别应成功")
+                .is_empty()
+        );
+        // 失效缓存后再次识别：模拟设置页切换模型文件，应重新加载并成功。
+        invalidate_engine();
+        assert!(
+            recognize_image(&blank)
+                .expect("失效重建后识别应成功")
+                .is_empty()
+        );
     }
 }

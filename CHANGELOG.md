@@ -4,11 +4,23 @@
 
 ## [Unreleased]
 
+### Added
+
+- 全局热键启动自愈（从 rucap 移植）：幂等注册入口、启动 5 秒后延迟重注册、系统唤醒补注册、
+  失败态系统通知与托盘「热键异常 · 点此重试」入口，改键后延迟复检；见 `docs/HOTKEY_STARTUP.md`
+
 ### Changed
 
 - `rgpui` / `rgpui-platform` 升级到 1.9.0（框架级热更新通道收敛、外部 surface 与视频互操作、
   新增不依赖 GPU 的终端渲染后端 `rgpui-tui`，`desktop` / `svg` 改为默认开启的特性；
   公开 API 向后兼容）
+- 离线 OCR 由 `ocr-rs`（C++ MNN + PP-OCRv5 mobile 21MB）切换为 `rusto-rs` 0.4
+  （纯 Rust 推理 + PP-OCRv6 tiny 6.4MB，与 rucap / rujian 同源），实测综合快约 2 倍，
+  构建免 LLVM / libclang；设置页切换模型文件后立即生效，无需重启
+
+### Fixed
+
+- 内嵌 OCR 模型部署到用户机器时设置页误报「模型缺失」；内嵌缓存改为完整内容校验与临时文件原子替换
 
 后续规划见 [docs/ROADMAP.md](docs/ROADMAP.md)。
 
