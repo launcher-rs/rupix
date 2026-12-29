@@ -22,7 +22,7 @@ use std::sync::{Arc, RwLock};
 use image::RgbaImage;
 use rusto::ffi_bindgen::{
     DetectTextResult, DetectionConfig, InitializeConfig, OcrRunOptions, OutputGranularity,
-    RecognitionConfig, RustO,
+    PostDetectionOptions, PreRecognitionOptions, RecognitionConfig, RustO,
 };
 
 use crate::{config, shapes::PixelRect};
@@ -537,6 +537,27 @@ fn engine() -> anyhow::Result<Arc<RustO>> {
     Ok(fresh)
 }
 
+/// 构造识别选项：收紧检测框外扩与同行字距，避免 UI 相邻小按钮被合并成一行。
+///
+/// 13 张测试图实测：默认参数（unclip 2.0 / det_thresh 0.3 / word_x 0.4）会把
+/// 「编辑 视图工具」等相邻按钮并成一行；收紧后合成图 CER 仍为 0，
+/// UI 菜单独立成行命中数 4 → 17，平均框高 30.4 → 22.6，耗时约 +6~11%。
+fn run_options() -> OcrRunOptions {
+    OcrRunOptions {
+        output: OutputGranularity::Lines,
+        post_detection: Some(PostDetectionOptions {
+            unclip_ratio: Some(1.2),
+            threshold: Some(0.40),
+            ..Default::default()
+        }),
+        pre_recognition: Some(PreRecognitionOptions {
+            word_x_threshold: Some(0.15),
+            ..Default::default()
+        }),
+        ..Default::default()
+    }
+}
+
 /// 识别整张底图并过滤，返回可直接展示 / 落标注的行。
 ///
 /// # 注意
@@ -555,12 +576,8 @@ pub fn recognize_image(img: &RgbaImage) -> anyhow::Result<Vec<OcrLine>> {
         rgb.push(pixel[1]);
         rgb.push(pixel[2]);
     }
-    let options = OcrRunOptions {
-        output: OutputGranularity::Lines,
-        ..Default::default()
-    };
     let result = engine
-        .detect_text_rgb(rgb, width, height, stride as u64, options)
+        .detect_text_rgb(rgb, width, height, stride as u64, run_options())
         .map_err(|error| anyhow::anyhow!("OCR 识别失败：{error}"))?;
     let lines = match result {
         DetectTextResult::Structured { results } => results

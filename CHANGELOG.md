@@ -17,6 +17,9 @@
 - 离线 OCR 由 `ocr-rs`（C++ MNN + PP-OCRv5 mobile 21MB）切换为 `rusto-rs` 0.4
   （纯 Rust 推理 + PP-OCRv6 tiny 6.4MB，与 rucap / rujian 同源），实测综合快约 2 倍，
   构建免 LLVM / libclang；设置页切换模型文件后立即生效，无需重启
+- 收紧 rusto 检测参数（`unclip_ratio=1.2`、`threshold=0.40`、`word_x_threshold=0.15`），
+  减少 UI 相邻小按钮被合并成一行；13 图实测合成图 CER 不变、UI 菜单独立成行命中 4 → 17、
+  平均框高 30.4 → 22.6px，耗时约 +6~11%
 
 ### Fixed
 
