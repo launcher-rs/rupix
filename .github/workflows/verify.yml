@@ -7,7 +7,7 @@
 #   lint    —— Linux 上跑 fmt 检查 + clippy（-D warnings）；
 #   desktop —— Windows / Linux / macOS 三平台编译（常规版 + 内嵌版）→ --version/--help
 #              冒烟 → 单测 → 打包，与 release.yml 的交付结构保持一致。
-#              Windows 额外跑一次 `cargo clippy --release`：cfg(windows) 专属代码
+#              Windows 额外跑一次 `cargo clippy --profile <profile>`：cfg(windows) 专属代码
 #              （剪贴板 / 注册表开机启动 / 控制台挂接）只有 Windows 才会编译到。
 #
 # 本工作流只产出 Actions artifacts（保留 7 天），不创建/更新任何 GitHub Release：
