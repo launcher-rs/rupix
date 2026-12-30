@@ -1,0 +1,244 @@
+# 手动验证（仅 workflow_dispatch）：发布前对最新代码做全量编译、冒烟、单测与打包验证。
+#
+# 单独成文件，避免和 ci.yml（push / PR 检查）以及 release.yml（v* tag 正式发版）
+# 的入口混在一起，点错就发版。
+#
+# job 划分：
+#   lint    —— Linux 上跑 fmt 检查 + clippy（-D warnings）；
+#   desktop —— Windows / Linux / macOS 三平台编译（常规版 + 内嵌版）→ --version/--help
+#              冒烟 → 单测 → 打包，与 release.yml 的交付结构保持一致。
+#              Windows 额外跑一次 `cargo clippy --release`：cfg(windows) 专属代码
+#              （剪贴板 / 注册表开机启动 / 控制台挂接）只有 Windows 才会编译到。
+#
+# 本工作流只产出 Actions artifacts（保留 7 天），不创建/更新任何 GitHub Release：
+# 手动滚动 `latest` 会抢占 /releases/latest，影响应用内更新检查；且开发版与正式版
+# 同版本号、修复后同名覆盖无法确认，普通用户容易误当作正式安装包下载。
+# 对外安装包一律由 `v*` tag 触发 release.yml 生成。
+name: verify
+
+on:
+  workflow_dispatch:
+    inputs:
+      profile:
+        description: '编译档（release 更快；size 与正式安装包一致但 fat LTO 更慢）'
+        required: false
+        default: 'release'
+        type: choice
+        options: [release, size]
+
+# 同一分支的新提交会取消进行中的旧跑，省 runner 时长。
+concurrency:
+  group: verify-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  # 静态检查：格式 + lint。放在 Linux 单跑，最快拿到结论。
+  lint:
+    name: fmt + clippy
+    runs-on: ubuntu-22.04
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: 安装 Rust
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+
+      - uses: Swatinem/rust-cache@v2
+
+      # clippy 要完整编译一遍，系统依赖与构建一致；Linux 故意钉 22.04（glibc 基线只升不降）。
+      - name: 安装系统依赖（Linux）
+        shell: bash
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends libclang-dev \
+            libwayland-dev libxkbcommon-dev libxkbcommon-x11-dev libx11-dev libx11-xcb-dev libxcb1-dev \
+            libasound2-dev libudev-dev
+
+      - name: 格式检查（cargo fmt --check）
+        shell: bash
+        run: cargo fmt --check
+
+      - name: 静态检查（cargo clippy -- -D warnings）
+        shell: bash
+        run: cargo clippy -- -D warnings
+
+  # 三平台构建 + 冒烟 + 单测 + 打包：与 release.yml 的桌面矩阵及交付结构保持一致。
+  desktop:
+    name: build (${{ matrix.name }})
+    needs: lint
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: windows-latest
+            name: windows-x86_64
+          - os: ubuntu-22.04
+            name: linux-x86_64
+          - os: macos-latest
+            name: macos-aarch64
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: 安装 Rust
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy
+
+      - uses: Swatinem/rust-cache@v2
+
+      # ocr-rs / bindgen 要用 libclang，Windows runner 默认没有，装一份 LLVM。
+      - name: 安装 LLVM（Windows）
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          if (-not (Test-Path -LiteralPath 'C:\Program Files\LLVM\bin\libclang.dll')) {
+            winget install -e --id LLVM.LLVM --silent --accept-source-agreements --accept-package-agreements
+          }
+          "LIBCLANG_PATH=C:\Program Files\LLVM\bin" >> $env:GITHUB_ENV
+
+      - name: 安装系统依赖（Linux）
+        if: runner.os == 'Linux'
+        shell: bash
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends libclang-dev \
+            libwayland-dev libxkbcommon-dev libxkbcommon-x11-dev libx11-dev libx11-xcb-dev libxcb1-dev \
+            libasound2-dev libudev-dev
+
+      - name: 安装 LLVM（macOS）
+        if: runner.os == 'macOS'
+        shell: bash
+        run: |
+          brew install llvm || true
+          if [ -d /opt/homebrew/opt/llvm ]; then echo "LIBCLANG_PATH=/opt/homebrew/opt/llvm/lib" >> "$GITHUB_ENV"; fi
+          if [ -d /usr/local/opt/llvm ]; then echo "LIBCLANG_PATH=/usr/local/opt/llvm/lib" >> "$GITHUB_ENV"; fi
+
+      # Windows 专属代码的 lint：依赖与后面的构建同 profile，可直接复用编译结果。
+      - name: 静态检查（cargo clippy，仅 Windows）
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          $prof = '${{ inputs.profile }}'
+          cargo clippy --profile $prof -- -D warnings
+
+      # 两次构建产物同名（target/<profile>/rupix），中途改名存下，避免后一次覆盖前一次。
+      # 静态 CRT 与 bindgen 参数由仓库 .cargo/config.toml 自带，CI 无需另配。
+      - name: 编译（Windows）
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          $prof = '${{ inputs.profile }}'
+          New-Item -ItemType Directory -Force -Path 'pkg' | Out-Null
+          cargo build --profile $prof
+          Copy-Item -Path "target/$prof/rupix.exe" -Destination 'pkg/rupix-regular.exe'
+          cargo build --profile $prof --features bundled-ocr-models
+          Copy-Item -Path "target/$prof/rupix.exe" -Destination 'pkg/rupix-bundled.exe'
+
+      - name: 编译（Linux/macOS）
+        if: runner.os != 'Windows'
+        shell: bash
+        run: |
+          prof='${{ inputs.profile }}'
+          mkdir -p pkg
+          cargo build --profile "$prof"
+          cp "target/$prof/rupix" pkg/rupix-regular
+          cargo build --profile "$prof" --features bundled-ocr-models
+          cp "target/$prof/rupix" pkg/rupix-bundled
+
+      # 冒烟：--version/--help 必须立刻正常退出。
+      # Windows 注意：release/size 档带 windows_subsystem="windows"，是 GUI 子系统程序，
+      # pwsh 里 `& exe` 不等待退出也不写 $LASTEXITCODE，必须 Start-Process -Wait -PassThru
+      # 拿真实退出码。
+      - name: 冒烟（Windows）
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          $prof = '${{ inputs.profile }}'
+          $exe = (Resolve-Path -LiteralPath ".\target\$prof\rupix.exe").Path
+          foreach ($flag in '--version', '--help') {
+            $proc = Start-Process -FilePath $exe -ArgumentList $flag -NoNewWindow -Wait -PassThru
+            if ($proc.ExitCode -ne 0) { throw "冒烟失败：$flag（退出码 $($proc.ExitCode)）" }
+          }
+
+      - name: 冒烟（Linux/macOS）
+        if: runner.os != 'Windows'
+        shell: bash
+        run: |
+          prof='${{ inputs.profile }}'
+          "./target/$prof/rupix" --version
+          "./target/$prof/rupix" --help >/dev/null
+
+      # 单测走默认 test 档，与本地 `cargo test --bins` 一致；
+      # 不用 size 档跑单测，避免 fat LTO 拖慢验证。
+      - name: 单元测试（cargo test --bins）
+        shell: bash
+        run: cargo test --bins
+
+      # glibc 基线信息：不作失败判定，只为发版时核对“最低可运行环境”留证据。
+      - name: glibc 基线（Linux，仅信息）
+        if: runner.os == 'Linux'
+        shell: bash
+        run: |
+          prof='${{ inputs.profile }}'
+          echo 'glibc 基线需求（最高三行）：'
+          objdump -T "target/$prof/rupix" | grep -o 'GLIBC_[0-9.]*' | sort -Vu | tail -3
+
+      - name: 依赖库检查（macOS，仅信息）
+        if: runner.os == 'macOS'
+        shell: bash
+        run: |
+          prof='${{ inputs.profile }}'
+          otool -L "target/$prof/rupix"
+
+      # 打包与 release.yml 保持同名同结构（常规版 + 内嵌版），便于对照验证正式安装包布局。
+      - name: 打包（Windows）
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          $prof = '${{ inputs.profile }}'
+          New-Item -ItemType Directory -Force -Path 'dist', 'stage-regular', 'stage-bundled' | Out-Null
+          Copy-Item -Path 'pkg/rupix-regular.exe', 'README.md', 'LICENSE-APACHE' -Destination 'stage-regular/'
+          Rename-Item -Path 'stage-regular/rupix-regular.exe' -NewName 'rupix.exe'
+          Copy-Item -Path 'pkg/rupix-bundled.exe', 'README.md', 'LICENSE-APACHE' -Destination 'stage-bundled/'
+          Rename-Item -Path 'stage-bundled/rupix-bundled.exe' -NewName 'rupix.exe'
+          if (Test-Path "target/$prof/models") {
+            Copy-Item -Path "target/$prof/models" -Destination 'stage-regular/models' -Recurse
+          } else {
+            Write-Output '::warning::输出目录旁没有 models（构建脚本未分发），常规包缺 OCR 模型'
+          }
+          Compress-Archive -Path 'stage-regular/*' -DestinationPath 'dist/rupix-${{ matrix.name }}.zip'
+          Compress-Archive -Path 'stage-bundled/*' -DestinationPath 'dist/rupix-${{ matrix.name }}-bundled.zip'
+
+      - name: 打包（Linux/macOS）
+        if: runner.os != 'Windows'
+        shell: bash
+        run: |
+          prof='${{ inputs.profile }}'
+          mkdir -p dist stage-regular stage-bundled
+          cp pkg/rupix-regular stage-regular/rupix
+          cp README.md LICENSE-APACHE stage-regular/
+          cp pkg/rupix-bundled stage-bundled/rupix
+          cp README.md LICENSE-APACHE stage-bundled/
+          if [ -d "target/$prof/models" ]; then
+            cp -r "target/$prof/models" stage-regular/models
+          else
+            echo "::warning::输出目录旁没有 models（构建脚本未分发），常规包缺 OCR 模型"
+          fi
+          tar -czf "dist/rupix-${{ matrix.name }}.tar.gz" -C stage-regular .
+          tar -czf "dist/rupix-${{ matrix.name }}-bundled.tar.gz" -C stage-bundled .
+
+      # 只上传 Actions artifacts，不创建/更新 GitHub Release。
+      - name: 上传构建产物（Actions artifact）
+        uses: actions/upload-artifact@v4
+        with:
+          name: rupix-${{ matrix.name }}
+          path: dist/*
+          retention-days: 7
