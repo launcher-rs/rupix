@@ -8,7 +8,7 @@
 use crate::{
     autostart,
     capture::{begin_capture, begin_picker, cap_log},
-    config, export,
+    config, diagnostics, export,
     hotkey::{
         HotkeyKind, apply_global_hotkey, hotkey_value_to_string, register_all_hotkeys,
         save_hotkey_string,
@@ -412,6 +412,12 @@ pub struct RupixApp {
     recents: Vec<(PathBuf, String)>,
     /// 开机启动当前状态（通用 Tab 开关的显示与切换依据，启动时读真实状态）。
     autostart: bool,
+    /// 异常退出后自动恢复开关（通用 Tab；持久化在统一配置，下次启动生效）。
+    auto_restart: bool,
+    /// 诊断日志开关（通用 Tab；实时生效并持久化在统一配置）。
+    logging_enabled: bool,
+    /// 待下次启动生效的日志路径预览（`None` 表示与当前实际路径一致）。
+    pending_log_path: Option<String>,
     /// 最近一次全局热键注册失败摘要（`None` 表示全部生效，托盘据此显示重试入口）。
     pub(crate) hotkey_error: Option<String>,
 }
@@ -452,6 +458,9 @@ impl RupixApp {
             recents: Vec::new(),
             // 开机启动状态实时取自注册表 / 自启动文件，避免与系统实际状态脱节。
             autostart: autostart::is_enabled(),
+            auto_restart: config::load().recovery.auto_restart,
+            logging_enabled: diagnostics::enabled(),
+            pending_log_path: None,
             hotkey_error,
         }
     }
@@ -656,6 +665,99 @@ impl RupixApp {
                 self.set_status(&msg, cx);
             }
         }
+    }
+
+    /// 切换「异常退出后自动恢复」：仅持久化用户选择，下次启动决定是否派生守护。
+    ///
+    /// 守护在启动期按配置派生，运行中切换不立即增删后台进程，避免 IPC 复杂度；
+    /// 状态栏明确告知「下次启动生效」，用户不会误以为当前已立刻生效。
+    fn toggle_auto_restart(&mut self, cx: &mut Context<Self>) {
+        let target = !self.auto_restart;
+        config::update(|cfg| cfg.recovery.auto_restart = target);
+        self.auto_restart = target;
+        crate::diagnostics::log(&format!("用户切换自动恢复开关：{target}"));
+        self.set_status(
+            &tr(if target {
+                "diag.recovery.enabled"
+            } else {
+                "diag.recovery.disabled"
+            }),
+            cx,
+        );
+    }
+
+    /// 切换诊断日志开关：立即生效并持久化，关闭时同步停用异常提醒与自动恢复。
+    fn toggle_logging(&mut self, cx: &mut Context<Self>) {
+        let target = !self.logging_enabled;
+        if !target {
+            // 关闭前留最后一条记录，方便事后追溯是谁在何时关掉的。
+            diagnostics::log("用户关闭诊断日志");
+        }
+        config::update(|cfg| cfg.logging.enabled = target);
+        diagnostics::set_enabled(target);
+        self.logging_enabled = target;
+        self.set_status(
+            &tr(if target {
+                "diag.logging.enabled"
+            } else {
+                "diag.logging.disabled"
+            }),
+            cx,
+        );
+    }
+
+    /// 选择自定义日志目录（原生目录对话框，校验可写后保存，下次启动生效）。
+    fn pick_log_dir(&mut self, cx: &mut Context<Self>) {
+        let receiver = cx.prompt_for_paths(PathPromptOptions {
+            files: false,
+            directories: true,
+            multiple: false,
+            prompt: Some(tr("diag.logging.prompt").into()),
+        });
+        cx.spawn(async move |this, cx| {
+            let Ok(Ok(Some(paths))) = receiver.await else {
+                return;
+            };
+            let Some(dir) = paths.into_iter().next() else {
+                return;
+            };
+            let dir = dir.into_path();
+            if !diagnostics::is_writable_dir(&dir) {
+                let _ = this.update(cx, |state, cx| {
+                    state.set_status(&tr("diag.logging.invalid"), cx);
+                });
+                return;
+            }
+            let next = diagnostics::log_path_in(&dir).display().to_string();
+            let _ = this.update(cx, |state, cx| {
+                state.apply_log_dir(Some(dir), next, cx);
+            });
+        })
+        .detach();
+    }
+
+    /// 恢复系统默认日志目录（应用数据目录，下次启动生效）。
+    fn reset_log_dir(&mut self, cx: &mut Context<Self>) {
+        let next = diagnostics::default_log_path_display();
+        self.apply_log_dir(None, next, cx);
+    }
+
+    /// 落盘新的日志目录并提示下次启动生效。
+    ///
+    /// 先在旧目录写 `clean:` 标记，让正在运行的守护安静收尾；
+    /// 守护绑定启动时的目录，不会把新目录缺失的状态文件误判成崩溃。
+    fn apply_log_dir(
+        &mut self,
+        dir: Option<PathBuf>,
+        next_display: String,
+        cx: &mut Context<Self>,
+    ) {
+        diagnostics::mark_clean_exit("log_dir_changed");
+        config::update(|cfg| cfg.logging.dir = dir);
+        diagnostics::log(&format!("用户变更日志目录，下次启动生效：{next_display}"));
+        self.pending_log_path = Some(next_display.clone());
+        let msg = tr_fmt("diag.logging.updated", &[("dir", &next_display)]);
+        self.set_status(&msg, cx);
     }
 
     /// 设置「截图后自动复制到剪贴板」：先持久化再回执，下次启动保持一致。
@@ -1352,7 +1454,7 @@ impl RupixApp {
             .child(self.download_card(cx))
     }
 
-    /// 通用 Tab：界面语言卡 + 开机启动卡。
+    /// 通用 Tab：界面语言卡 + 开机启动卡 + 异常自动恢复卡 + 诊断日志卡。
     fn general_tab(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let view = cx.entity();
         let current = lang();
@@ -1409,13 +1511,15 @@ impl RupixApp {
                     .text_color(rgb(0x888888))
                     .child(tr("lang.note")),
             );
-        // 语言卡 + 开机启动卡，竖排成一列（OCR 配置已独立成 Tab）。
+        // 语言卡 + 开机启动卡 + 自动恢复卡 + 诊断日志卡，竖排成一列（OCR 配置已独立成 Tab）。
         div()
             .flex()
             .flex_col()
             .gap_3()
             .child(lang_card)
             .child(self.autostart_card(cx))
+            .child(self.logging_card(cx))
+            .child(self.recovery_card(cx))
     }
 
     /// 开机启动卡（通用 Tab）：显示当前状态，点击在“开启 / 关闭”间切换。
@@ -1468,6 +1572,162 @@ impl RupixApp {
             );
         }
         card
+    }
+
+    /// 诊断日志卡（通用 Tab）：开关日志、自定义目录、打开日志所在文件夹。
+    ///
+    /// 开关实时生效；目录在启动时固定，改动提示「下次启动生效」，
+    /// 避免守护进程与主进程在同一运行期内读到两个不同的会话状态文件。
+    fn logging_card(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let v = cx.entity();
+        let on = self.logging_enabled;
+        let mut card = div()
+            .flex()
+            .flex_col()
+            .gap_2()
+            .p_3()
+            .rounded_md()
+            .bg(rgb(0xFFFFFF))
+            .child(div().text_sm().child(tr("diag.logging.title")))
+            .child(
+                div()
+                    .text_xs()
+                    .text_color(rgb(0x555555))
+                    .child(tr("diag.logging.note")),
+            )
+            .child(div().text_xs().text_color(rgb(0x555555)).child(tr_fmt(
+                "diag.logging.current",
+                &[("log", &diagnostics::log_path_display())],
+            )));
+        if let Some(pending) = &self.pending_log_path {
+            card = card.child(
+                div()
+                    .text_xs()
+                    .text_color(rgb(0x1E90FF))
+                    .child(tr_fmt("diag.logging.pending", &[("dir", pending)])),
+            );
+        }
+        card = card
+            .child({
+                let v = v.clone();
+                div()
+                    .id("rupix-btn-logging")
+                    .w(px(104.))
+                    .px_3()
+                    .py_1()
+                    .rounded_md()
+                    .text_sm()
+                    .text_center()
+                    .cursor_pointer()
+                    .bg(if on { rgb(0x1F9E4B) } else { rgb(0xEEEEEE) })
+                    .text_color(if on { rgb(0xFFFFFF) } else { rgb(0x333333) })
+                    .child(tr(if on {
+                        "diag.logging.on"
+                    } else {
+                        "diag.logging.off"
+                    }))
+                    .on_click(move |_, _, cx| {
+                        v.update(cx, |this, cx| this.toggle_logging(cx));
+                    })
+            })
+            .child(
+                div()
+                    .flex()
+                    .gap_2()
+                    .child({
+                        let v = v.clone();
+                        div()
+                            .id("rupix-btn-log-dir")
+                            .px_3()
+                            .py_1()
+                            .rounded_md()
+                            .text_sm()
+                            .cursor_pointer()
+                            .bg(rgb(0x1E90FF))
+                            .text_color(rgb(0xFFFFFF))
+                            .child(tr("diag.logging.pick"))
+                            .on_click(move |_, _, cx| {
+                                v.update(cx, |this, cx| this.pick_log_dir(cx));
+                            })
+                    })
+                    .child({
+                        let v = v.clone();
+                        div()
+                            .id("rupix-btn-log-dir-reset")
+                            .px_3()
+                            .py_1()
+                            .rounded_md()
+                            .text_sm()
+                            .cursor_pointer()
+                            .bg(rgb(0x888888))
+                            .text_color(rgb(0xFFFFFF))
+                            .child(tr("diag.logging.reset"))
+                            .on_click(move |_, _, cx| {
+                                v.update(cx, |this, cx| this.reset_log_dir(cx));
+                            })
+                    })
+                    .child({
+                        let v = v.clone();
+                        div()
+                            .id("rupix-btn-log-dir-open")
+                            .px_3()
+                            .py_1()
+                            .rounded_md()
+                            .text_sm()
+                            .cursor_pointer()
+                            .bg(rgb(0xEEEEEE))
+                            .text_color(rgb(0x333333))
+                            .child(tr("diag.logging.open"))
+                            .on_click(move |_, _, cx| {
+                                v.update(cx, |_, _| diagnostics::open_log_folder());
+                            })
+                    }),
+            );
+        card
+    }
+
+    /// 异常自动恢复卡（通用 Tab）：由用户自行决定是否开启守护，并交代诊断日志位置。
+    fn recovery_card(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let v = cx.entity();
+        let on = self.auto_restart;
+        let note = if diagnostics::enabled() {
+            tr_fmt(
+                "diag.recovery.note",
+                &[("log", &diagnostics::log_path_display())],
+            )
+        } else {
+            tr("diag.recovery.note_off")
+        };
+        div()
+            .flex()
+            .flex_col()
+            .gap_2()
+            .p_3()
+            .rounded_md()
+            .bg(rgb(0xFFFFFF))
+            .child(div().text_sm().child(tr("diag.recovery.title")))
+            .child(div().text_xs().text_color(rgb(0x555555)).child(note))
+            .child(
+                div()
+                    .id("rupix-btn-auto-restart")
+                    .w(px(104.))
+                    .px_3()
+                    .py_1()
+                    .rounded_md()
+                    .text_sm()
+                    .text_center()
+                    .cursor_pointer()
+                    .bg(if on { rgb(0x1F9E4B) } else { rgb(0xEEEEEE) })
+                    .text_color(if on { rgb(0xFFFFFF) } else { rgb(0x333333) })
+                    .child(tr(if on {
+                        "diag.recovery.on"
+                    } else {
+                        "diag.recovery.off"
+                    }))
+                    .on_click(move |_, _, cx| {
+                        v.update(cx, |this, cx| this.toggle_auto_restart(cx));
+                    }),
+            )
     }
 
     /// 关于 Tab：版本、简介与仓库地址（地址可一键打开 / 复制）。

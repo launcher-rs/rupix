@@ -5,7 +5,7 @@
 
 use rgpui::{App, AppContext, Entity, TrayIconEvent, TrayMenuItem, WindowHandle};
 
-use crate::{app::RupixApp, i18n::tr, viewer::open_image_for_edit_in_app};
+use crate::{app::RupixApp, diagnostics, i18n::tr, viewer::open_image_for_edit_in_app};
 
 /// 托盘菜单项编号（与点击回调中的分支对应）。
 const MENU_REGION: &str = "capture_region";
@@ -62,7 +62,12 @@ pub fn setup_tray(
         MENU_EDIT_LAST => main.update(cx, |view, cx| view.open_last_for_edit(cx)),
         MENU_SHOW => show_main_window(cx, main_win),
         MENU_HOTKEY_RETRY => crate::app::refresh_hotkeys(cx, &main, true),
-        MENU_QUIT => cx.quit(),
+        MENU_QUIT => {
+            diagnostics::log("收到托盘退出请求");
+            // 先落盘正常退出标记，保证守护不会把主动退出误判为崩溃并重新拉起。
+            diagnostics::mark_clean_exit("tray_quit");
+            cx.quit();
+        }
         _ => {}
     });
 }
@@ -135,15 +140,20 @@ pub fn trigger_capture(
     fullscreen: bool,
 ) {
     // update_window 借出主窗口，再 update 主实体拿到 Context 发起异步捕获。
-    let _ = cx.update_window(main_win.into(), |_, window, cx| {
-        cx.update_entity(&main, |view, viewcx| {
-            if fullscreen {
-                view.begin_full(window, viewcx);
-            } else {
-                view.begin_region(window, viewcx);
-            }
-        });
-    });
+    if cx
+        .update_window(main_win.into(), |_, window, cx| {
+            cx.update_entity(&main, |view, viewcx| {
+                if fullscreen {
+                    view.begin_full(window, viewcx);
+                } else {
+                    view.begin_region(window, viewcx);
+                }
+            });
+        })
+        .is_err()
+    {
+        window_lost_notice(cx, "截图");
+    }
 }
 
 /// 从 App 上下文触发取色（托盘菜单 / 全局热键共用）。
@@ -151,17 +161,33 @@ pub fn trigger_capture(
 /// 与截图同理：借主窗口发起，后续浮层是独立新窗口。
 pub fn trigger_picker(cx: &mut App, main_win: WindowHandle<RupixApp>, main: Entity<RupixApp>) {
     // update_window 借出主窗口，再 update 主实体拿到 Context 发起异步取色。
-    let _ = cx.update_window(main_win.into(), |_, window, cx| {
-        cx.update_entity(&main, |view, viewcx| {
-            view.begin_picker(window, viewcx);
-        });
-    });
+    if cx
+        .update_window(main_win.into(), |_, window, cx| {
+            cx.update_entity(&main, |view, viewcx| {
+                view.begin_picker(window, viewcx);
+            });
+        })
+        .is_err()
+    {
+        window_lost_notice(cx, "取色");
+    }
 }
 
-/// 显示并激活设置窗口（托盘菜单 / 图标点击共用）。
-fn show_main_window(cx: &mut App, main_win: WindowHandle<RupixApp>) {
+/// 显示并激活设置窗口（托盘菜单 / 图标点击 / 重复启动唤醒共用）。
+pub fn show_main_window(cx: &mut App, main_win: WindowHandle<RupixApp>) {
     // 设置窗口只是被隐藏而非销毁，直接激活即可恢复显示。
-    let _ = cx.update_window(main_win.into(), |_, window, _| {
-        window.activate_window();
-    });
+    if cx
+        .update_window(main_win.into(), |_, window, _| {
+            window.activate_window();
+        })
+        .is_err()
+    {
+        window_lost_notice(cx, "显示设置窗口");
+    }
+}
+
+/// 主窗口失效时的统一提示：记日志 + 系统通知，不再静默吞掉热键。
+fn window_lost_notice(cx: &mut App, action: &str) {
+    diagnostics::log(&format!("主窗口不可用，{action}未执行"));
+    let _ = cx.show_notification(&tr("diag.window_lost_title"), &tr("diag.window_lost_body"));
 }

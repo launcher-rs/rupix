@@ -1648,6 +1648,239 @@ fn builtin(lang: &Lang, key: &str) -> Option<&'static str> {
                 "Failed to write file clipboard"
             }
         }
+        // —— 诊断、崩溃可见化与自动恢复 ——
+        "diag.fatal_title" => {
+            if zh {
+                "Rupix 启动失败"
+            } else {
+                "Rupix failed to start"
+            }
+        }
+        "diag.fatal_body" => {
+            if zh {
+                "原因：{error}\n\n诊断日志：{log}"
+            } else {
+                "Reason: {error}\n\nDiagnostic log: {log}"
+            }
+        }
+        "diag.fatal_body_off" => {
+            if zh {
+                "原因：{error}\n\n诊断日志已关闭，可在「设置 → 通用」开启后重试。"
+            } else {
+                "Reason: {error}\n\nDiagnostics are disabled. Enable them in Settings → General to collect logs."
+            }
+        }
+        "diag.main_view_missing" => {
+            if zh {
+                "主视图未初始化"
+            } else {
+                "Main view not initialized"
+            }
+        }
+        "diag.abnormal_title" => {
+            if zh {
+                "Rupix 上次异常退出"
+            } else {
+                "Rupix exited unexpectedly last time"
+            }
+        }
+        "diag.abnormal_body" => {
+            if zh {
+                "原因已写入诊断日志：{log}"
+            } else {
+                "Details were written to the diagnostic log: {log}"
+            }
+        }
+        "diag.recovered_title" => {
+            if zh {
+                "Rupix 已自动恢复"
+            } else {
+                "Rupix recovered automatically"
+            }
+        }
+        "diag.recovered_body" => {
+            if zh {
+                "上次异常退出已自动重新拉起，详情见日志：{log}"
+            } else {
+                "Relaunched after an unexpected exit. Log: {log}"
+            }
+        }
+        "diag.instance_active_title" => {
+            if zh {
+                "Rupix 已在运行"
+            } else {
+                "Rupix is already running"
+            }
+        }
+        "diag.instance_active_body" => {
+            if zh {
+                "已为你打开设置窗口，无需重复启动。"
+            } else {
+                "Brought the existing Settings window to front."
+            }
+        }
+        "diag.window_lost_title" => {
+            if zh {
+                "主窗口不可用"
+            } else {
+                "Main window unavailable"
+            }
+        }
+        "diag.window_lost_body" => {
+            if zh {
+                "本次操作未完成，请从托盘重新打开设置或重启 Rupix。"
+            } else {
+                "Action skipped. Reopen Settings from the tray or restart Rupix."
+            }
+        }
+        "diag.recovery.title" => {
+            if zh {
+                "异常退出后自动恢复"
+            } else {
+                "Auto-restart after unexpected exit"
+            }
+        }
+        "diag.recovery.note" => {
+            if zh {
+                "开启后由轻量守护在崩溃 / 异常终止时重新拉起，主动退出不会重启；下次启动生效。日志：{log}"
+            } else {
+                "A lightweight watchdog relaunches Rupix after a crash or abnormal termination (never after a normal quit). Takes effect on next start. Log: {log}"
+            }
+        }
+        "diag.recovery.on" => {
+            if zh {
+                "已开启"
+            } else {
+                "Enabled"
+            }
+        }
+        "diag.recovery.off" => {
+            if zh {
+                "已关闭"
+            } else {
+                "Disabled"
+            }
+        }
+        "diag.recovery.enabled" => {
+            if zh {
+                "已开启异常自动恢复（下次启动生效）"
+            } else {
+                "Auto-restart enabled (takes effect on next start)"
+            }
+        }
+        "diag.recovery.disabled" => {
+            if zh {
+                "已关闭异常自动恢复（下次启动生效）"
+            } else {
+                "Auto-restart disabled (takes effect on next start)"
+            }
+        }
+        "diag.recovery.note_off" => {
+            if zh {
+                "开启后由轻量守护在崩溃 / 异常终止时重新拉起，主动退出不会重启；需先开启诊断日志，下次启动生效。"
+            } else {
+                "A lightweight watchdog relaunches Rupix after a crash or abnormal termination (never after a normal quit). Requires diagnostic logging enabled. Takes effect on next start."
+            }
+        }
+        // —— 诊断日志开关与自定义目录 ——
+        "diag.logging.title" => {
+            if zh {
+                "诊断日志"
+            } else {
+                "Diagnostic log"
+            }
+        }
+        "diag.logging.note" => {
+            if zh {
+                "记录启动、热键、托盘与崩溃回溯（不含截图内容）；关闭后异常退出提醒与自动恢复也不可用。"
+            } else {
+                "Records startup, hotkeys, tray events and crash backtraces (no screenshot contents). Disabling also turns off abnormal-exit alerts and auto-restart."
+            }
+        }
+        "diag.logging.on" => {
+            if zh {
+                "已开启"
+            } else {
+                "Enabled"
+            }
+        }
+        "diag.logging.off" => {
+            if zh {
+                "已关闭"
+            } else {
+                "Disabled"
+            }
+        }
+        "diag.logging.enabled" => {
+            if zh {
+                "已开启诊断日志"
+            } else {
+                "Diagnostic log enabled"
+            }
+        }
+        "diag.logging.disabled" => {
+            if zh {
+                "已关闭诊断日志（异常提醒与自动恢复同步停用）"
+            } else {
+                "Diagnostic log disabled (abnormal-exit alerts and auto-restart paused)"
+            }
+        }
+        "diag.logging.current" => {
+            if zh {
+                "当前日志：{log}"
+            } else {
+                "Current log: {log}"
+            }
+        }
+        "diag.logging.pending" => {
+            if zh {
+                "下次启动：{dir}"
+            } else {
+                "Next start: {dir}"
+            }
+        }
+        "diag.logging.pick" => {
+            if zh {
+                "选择目录…"
+            } else {
+                "Choose folder…"
+            }
+        }
+        "diag.logging.reset" => {
+            if zh {
+                "恢复默认"
+            } else {
+                "Default"
+            }
+        }
+        "diag.logging.open" => {
+            if zh {
+                "打开文件夹"
+            } else {
+                "Open folder"
+            }
+        }
+        "diag.logging.prompt" => {
+            if zh {
+                "选择诊断日志目录"
+            } else {
+                "Choose diagnostic log folder"
+            }
+        }
+        "diag.logging.invalid" => {
+            if zh {
+                "目录不可写，日志路径未更改"
+            } else {
+                "Folder is not writable, log path unchanged"
+            }
+        }
+        "diag.logging.updated" => {
+            if zh {
+                "日志目录已设为：{dir}（下次启动生效）"
+            } else {
+                "Log folder set to: {dir} (takes effect on next start)"
+            }
+        }
         _ => return None,
     })
 }

@@ -38,6 +38,10 @@ pub struct AppConfig {
     pub ocr: OcrFiles,
     /// 截图完成后的行为开关。
     pub shot: ShotBehavior,
+    /// 进程异常退出后的自动恢复开关。
+    pub recovery: RecoveryConfig,
+    /// 诊断日志开关与自定义目录。
+    pub logging: LoggingConfig,
 }
 
 impl Default for AppConfig {
@@ -49,6 +53,8 @@ impl Default for AppConfig {
             lang: None,
             ocr: OcrFiles::default(),
             shot: ShotBehavior::default(),
+            recovery: RecoveryConfig::default(),
+            logging: LoggingConfig::default(),
         }
     }
 }
@@ -96,6 +102,33 @@ impl Default for ShotBehavior {
     }
 }
 
+/// 异常退出后的自动恢复设置（用户可自行开关，默认关闭）。
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+#[serde(default)]
+pub struct RecoveryConfig {
+    /// 主进程非正常终止时由轻量守护自动重新拉起（下次启动生效）。
+    pub auto_restart: bool,
+}
+
+/// 诊断日志设置：默认开启并写入系统应用数据目录，可由用户关闭或换目录。
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(default)]
+pub struct LoggingConfig {
+    /// 是否记录诊断日志与会话状态（关闭后异常提醒与自动恢复也不可用）。
+    pub enabled: bool,
+    /// 自定义日志目录；`None` 表示使用系统应用数据目录。
+    pub dir: Option<PathBuf>,
+}
+
+impl Default for LoggingConfig {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            dir: None,
+        }
+    }
+}
+
 /// 全局配置缓存（进程内单例，`update` 同步写盘）。
 static STATE: OnceLock<RwLock<AppConfig>> = OnceLock::new();
 
@@ -110,6 +143,15 @@ pub fn load() -> AppConfig {
         Ok(guard) => guard.clone(),
         Err(poisoned) => poisoned.into_inner().clone(),
     }
+}
+
+/// 直接从磁盘重读配置（不读也不改进程缓存）。
+///
+/// 守护进程与主程序是两个进程，主程序改设置只刷新自己的内存缓存并写盘；
+/// 守护必须靠本函数感知「关闭自动恢复 / 关闭日志 / 更换日志目录」，
+/// 否则会一直用启动时的旧配置 polling，导致关不掉或状态文件错位。
+pub fn load_fresh() -> AppConfig {
+    load_or_recover(&config_path())
 }
 
 /// 读-改-写：在缓存副本上应用 `f` 后原子落盘。
@@ -129,7 +171,9 @@ pub fn update(f: impl FnOnce(&mut AppConfig)) {
 }
 
 /// 配置目录：优先程序所在目录（绿色便携），取不到时回退系统临时目录。
-fn config_dir() -> PathBuf {
+///
+/// 只有配置文件放这里；诊断日志与会话状态走 [`crate::diagnostics`] 的可配置目录。
+pub fn config_dir() -> PathBuf {
     std::env::current_exe()
         .ok()
         .and_then(|exe| exe.parent().map(Path::to_path_buf))
@@ -200,6 +244,9 @@ mod tests {
         assert!(cfg.lang.is_none());
         assert!(cfg.shot.auto_copy);
         assert!(!cfg.shot.open_editor);
+        assert!(!cfg.recovery.auto_restart);
+        assert!(cfg.logging.enabled);
+        assert!(cfg.logging.dir.is_none());
     }
 
     /// JSON 往返：写入后读回，字段与类型保持一致。
@@ -221,6 +268,11 @@ mod tests {
                 open_editor: true,
                 ..Default::default()
             },
+            recovery: RecoveryConfig { auto_restart: true },
+            logging: LoggingConfig {
+                enabled: false,
+                dir: Some(PathBuf::from("D:/rupix-logs")),
+            },
             ..Default::default()
         };
         write_config(&path, &cfg).unwrap();
@@ -230,6 +282,22 @@ mod tests {
         assert_eq!(back.hotkeys.full.as_deref(), Some("ctrl-shift-f"));
         assert_eq!(back.ocr.keys, cfg.ocr.keys);
         assert!(back.shot.auto_copy && back.shot.open_editor);
+        assert!(back.recovery.auto_restart);
+        assert!(!back.logging.enabled);
+        assert_eq!(back.logging.dir, cfg.logging.dir);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// 旧版配置（无 logging 字段）：反序列化时按默认值补全，保证升级兼容。
+    #[test]
+    fn legacy_json_gets_default_logging() {
+        let dir = temp_dir("legacy");
+        let path = dir.join(CONFIG_FILE);
+        fs::write(&path, r#"{"version":1,"shot":{"auto_copy":false}}"#).unwrap();
+        let cfg = load_or_recover(&path);
+        assert!(!cfg.shot.auto_copy);
+        assert!(cfg.logging.enabled);
+        assert!(cfg.logging.dir.is_none());
         let _ = fs::remove_dir_all(&dir);
     }
 

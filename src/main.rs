@@ -6,6 +6,7 @@ mod autostart;
 mod capture;
 mod cli;
 mod config;
+mod diagnostics;
 mod export;
 mod hotkey;
 mod i18n;
@@ -16,6 +17,7 @@ mod shapes;
 mod toast;
 mod tray;
 mod viewer;
+mod watchdog;
 mod window;
 
 use std::{cell::RefCell, rc::Rc, time::Duration};
@@ -23,10 +25,18 @@ use std::{cell::RefCell, rc::Rc, time::Duration};
 use rgpui::{App, Bounds, Entity, WindowHandle, prelude::*, px, size};
 use rgpui_platform::application;
 
-use crate::{app::RupixApp, hotkey::HotkeyKind};
+use crate::{
+    app::RupixApp,
+    diagnostics as diag,
+    hotkey::HotkeyKind,
+    i18n::{tr, tr_fmt},
+    watchdog as wd,
+};
 
 /// 启动后延迟重注册全局热键的等待时间：避开开机自启、输入法与 Explorer 初始化高峰。
 const HOTKEY_RETRY_DELAY: Duration = Duration::from_secs(5);
+/// 上次异常退出提示的延迟：等托盘与事件循环就绪后再弹系统通知。
+const DIAG_NOTIFY_DELAY: Duration = Duration::from_millis(1500);
 
 // 检查器全局动作：F12 开关右侧 inspector 面板。
 // 仅调试构建（或显式 --features inspector）编译，release 默认剥离。
@@ -35,18 +45,33 @@ use rgpui::actions;
 #[cfg(any(feature = "inspector", debug_assertions))]
 actions!(inspector, [ToggleInspector]);
 
-/// 程序入口：带截图参数走命令行（截图后退出），无参数进图形界面。
+/// 程序入口：诊断初始化 → 守护/CLI 早分发 → 单例与图形界面。
 fn main() {
+    // 诊断最先初始化：覆盖守护、CLI 与 GUI 全部路径，任何崩溃都能留痕。
+    diag::init();
+
+    // 守护模式优先分发：不进 rgpui 事件循环，也不抢主程序单实例锁。
+    if wd::is_watchdog_invocation() {
+        std::process::exit(wd::run_watchdog());
+    }
     // CLI 早分发：不进 rgpui 事件循环，也不受单例守卫限制（允许与托盘进程并存）。
     if cli::is_cli_invocation() {
         std::process::exit(cli::run_cli());
     }
-    // 单例守卫：已有实例在跑（托盘常驻）则直接退出，避免热键冲突与重复托盘图标。
-    // 守卫必须存活整个进程期，故意泄漏持有到进程结束。
-    let Ok(_guard) = rgpui::SingleInstance::acquire("rupix") else {
+    // 单例守卫：已有实例在跑则唤醒它（显示设置窗 + 通知），避免静默退出。
+    let Ok(guard) = rgpui::SingleInstance::acquire("rupix") else {
+        diag::log("已有实例在运行，发送激活信号并退出");
+        let _ = rgpui::single_instance::send_activate_to_existing("rupix");
         return;
     };
-    std::mem::forget(_guard);
+    // 守卫必须存活整个进程期，且要在 app.run 闭包内注册激活回调，故泄漏为静态引用。
+    let guard: &'static rgpui::SingleInstance = Box::leak(Box::new(guard));
+    // 主 GUI 会话开始：判定上次是否异常终止，并写 running 标记供守护读取。
+    let last_abnormal = diag::begin_gui_session();
+    // 可选守护：仅用户开启自动恢复且非守护拉起的子进程时派发。
+    if wd::should_spawn_watchdog() {
+        wd::spawn_for_current_process();
+    }
     let app = application();
     // 休眠唤醒会让部分热键注册失效：经 Application 挂载唤醒回调（必须在 app.run 之前），
     // 用 Rc 桥接建窗后才能拿到的主视图实体。
@@ -58,6 +83,10 @@ fn main() {
         }
     });
     app.run(move |cx: &mut App| {
+        // 正常退出时落盘 clean 标记：守护据此安静结束，下次启动也不会误报异常。
+        std::mem::forget(cx.on_app_quit(|_cx| async {
+            diag::mark_clean_exit("app_quit");
+        }));
         // 初始化主题与内置组件（HotkeyInput / Input 等依赖它）。
         rgpui::init_all(cx);
         // 语言初始化必须在建窗前：窗口标题与状态文案都走词表。
@@ -128,18 +157,44 @@ fn main() {
                 view
             },
         );
-        // 建窗失败属于环境级故障（无显示服务 / 资源耗尽）：没有主窗口就挂不了托盘与热键，
-        // 打印原因后让事件循环自行结束，不用 expect 把用户砸进崩溃弹窗。
+        // 建窗失败属于环境级故障（无显示服务 / 资源耗尽）：没有主窗口就挂不了托盘与热键。
+        // release 无控制台，仅 eprintln 会彻底静默，故记日志 + 原生弹窗告知原因与日志位置。
         let main_win: WindowHandle<RupixApp> = match opened {
             Ok(handle) => handle,
             Err(error) => {
-                eprintln!("打开 Rupix 主窗口失败：{error}");
+                let body_key = if diag::enabled() {
+                    "diag.fatal_body"
+                } else {
+                    "diag.fatal_body_off"
+                };
+                let body = tr_fmt(
+                    body_key,
+                    &[
+                        ("error", &error.to_string()),
+                        ("log", &diag::log_path_display()),
+                    ],
+                );
+                diag::show_fatal_error(&tr("diag.fatal_title"), &body);
+                diag::mark_clean_exit("window_open_failed");
                 return;
             }
         };
-        // 建窗闭包同步执行，正常路径下必有实体；取不到同样按环境故障退出。
+        // 建窗闭包同步执行，正常路径下必有实体；取不到同样按环境故障可见化。
         let Some(main) = main_cell.borrow().clone() else {
-            eprintln!("Rupix 主视图未初始化，放弃启动");
+            let body_key = if diag::enabled() {
+                "diag.fatal_body"
+            } else {
+                "diag.fatal_body_off"
+            };
+            let body = tr_fmt(
+                body_key,
+                &[
+                    ("error", &tr("diag.main_view_missing")),
+                    ("log", &diag::log_path_display()),
+                ],
+            );
+            diag::show_fatal_error(&tr("diag.fatal_title"), &body);
+            diag::mark_clean_exit("main_view_missing");
             return;
         };
 
@@ -184,6 +239,43 @@ fn main() {
             }
         });
 
+        // 重复启动时由已有实例显示设置窗并提示，不再让用户对着「双击没反应」发懵。
+        let activate_win = main_win;
+        guard.on_activate(cx, move |cx| {
+            diag::log("收到另一实例的激活信号，显示设置窗口");
+            crate::tray::show_main_window(cx, activate_win);
+            let _ = cx.show_notification(
+                &tr("diag.instance_active_title"),
+                &tr("diag.instance_active_body"),
+            );
+        });
+        // 上次会话未正常结束：延迟弹通知交代原因与日志位置（守护拉起时文案区分）。
+        if last_abnormal {
+            let log_path = diag::log_path_display();
+            let recovered = wd::was_launched_by_watchdog();
+            cx.spawn(async move |cx| {
+                cx.background_executor().timer(DIAG_NOTIFY_DELAY).await;
+                cx.update(|cx| {
+                    let title = tr(if recovered {
+                        "diag.recovered_title"
+                    } else {
+                        "diag.abnormal_title"
+                    });
+                    let body = tr_fmt(
+                        if recovered {
+                            "diag.recovered_body"
+                        } else {
+                            "diag.abnormal_body"
+                        },
+                        &[("log", &log_path)],
+                    );
+                    diag::log(&format!("异常退出提醒已展示：{title}"));
+                    let _ = cx.show_notification(&title, &body);
+                });
+            })
+            .detach();
+        }
+        diag::log("GUI 启动完成，托盘与全局热键已挂载");
         cx.activate(true);
     });
 }
